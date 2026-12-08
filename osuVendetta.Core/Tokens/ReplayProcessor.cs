@@ -1,17 +1,17 @@
 ﻿using OsuParsers.Decoders;
 using OsuParsers.Enums;
-using OsuParsers.Enums.Replays;
 using OsuParsers.Replays;
 using OsuParsers.Replays.Objects;
 using osuVendetta.Core.Anticheat.Data;
 using osuVendetta.Core.AntiCheat;
 using osuVendetta.Core.Replays.Data;
-using System.Diagnostics;
 
 namespace osuVendetta.Core.Replays;
 
 public class ReplayProcessor : IReplayProcessor
 {
+    public static readonly string[] SupportedExtensions = [".osr", ".txt"];
+
     public AntiCheatModelConfig AntiCheatModelConfig => _model.Config;
 
     readonly IAntiCheatModel _model;
@@ -21,132 +21,205 @@ public class ReplayProcessor : IReplayProcessor
         _model = anticheatModel;
     }
 
-    public ReplayValidationResult IsValidReplay(Stream replayData)
+    public static bool IsSupportedReplayFile(string? path)
     {
-        Replay replay = ReplayDecoder.Decode(replayData);
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
 
-        if (replay.ReplayFrames.Count == 0)
-            return new ReplayValidationResult(false, $"Replay has no frames");
+        string ext = Path.GetExtension(path);
+        return ext.Equals(".osr", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".txt", StringComparison.OrdinalIgnoreCase);
+    }
 
-        switch (replay.Ruleset)
+    public static bool IsSupportedReplayFile(FileInfo? file) =>
+        file is not null && IsSupportedReplayFile(file.Name);
+
+    public static IEnumerable<FileInfo> EnumerateReplayFiles(DirectoryInfo directory)
+    {
+        if (!directory.Exists)
+            return [];
+
+        return directory
+            .EnumerateFiles("*", SearchOption.AllDirectories)
+            .Where(IsSupportedReplayFile);
+    }
+
+    public static bool ContainsReplayFiles(string? directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath))
+            return false;
+
+        try
         {
-            case Ruleset.Standard:
-                return new ReplayValidationResult(true, null);
-
-            default:
-                return new ReplayValidationResult(false, $"Unsupported Ruleset ({replay.Ruleset})");
+            DirectoryInfo dir = new(directoryPath);
+            return dir.Exists && EnumerateReplayFiles(dir).Any();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
         }
     }
 
-    public static float Normalize(double value, double mean, double dev)
+    public static int CountReplayFiles(string? directoryPath)
     {
-        float normalization = (float)((value - mean) / dev);
+        if (string.IsNullOrWhiteSpace(directoryPath))
+            return 0;
 
-        return float.IsNaN(normalization) ? 0f : normalization;  // Prevent NaN values
+        try
+        {
+            DirectoryInfo dir = new(directoryPath);
+            return dir.Exists ? EnumerateReplayFiles(dir).Count() : 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return 0;
+        }
     }
 
-    public static float DeNormalize(double value, double mean, double dev)
+    public ReplayValidationResult IsValidReplay(Stream replayData, bool rejectAutoMods = false)
     {
-        float denormalized = (float)((value * dev) + mean);
+        if (IsTextReplayStream(replayData))
+        {
+            TextReplayDecoder.TryDecode(replayData, out _, out ReplayValidationResult textValidation);
+            return textValidation;
+        }
 
-        return float.IsNaN(denormalized) ? 0f : denormalized;
+        Replay replay = ReplayDecoder.Decode(replayData);
+        return ValidateDecodedReplay(replay, rejectAutoMods);
+    }
+
+    public static ReplayValidationResult ValidateDecodedReplay(Replay replay, bool rejectAutoMods = false)
+    {
+        if (replay.ReplayFrames.Count == 0)
+            return new ReplayValidationResult(false, "Replay has no frames");
+
+        if (replay.Ruleset != Ruleset.Standard)
+            return new ReplayValidationResult(false, $"Unsupported Ruleset ({replay.Ruleset})");
+
+        if (rejectAutoMods && (replay.Mods & (Mods.Relax | Mods.Relax2 | Mods.Autoplay | Mods.Cinema)) != 0)
+            return new ReplayValidationResult(false, $"Replay uses automated mod ({replay.Mods})");
+
+        return new ReplayValidationResult(true, null);
+    }
+
+    public bool TryCreateTokens(Stream replayData, out ReplayTokens? tokens, out ReplayValidationResult validation, bool rejectAutoMods = false)
+    {
+        if (IsTextReplayStream(replayData))
+        {
+            if (!TextReplayDecoder.TryDecode(replayData, out List<ReplayFrame> textFrames, out validation))
+            {
+                tokens = null;
+                return false;
+            }
+
+            tokens = BuildTokensFromFrames(textFrames);
+            if (tokens.RawFrames.Length == 0)
+            {
+                validation = new ReplayValidationResult(false, "Replay contains no gameplay frames after sanitization");
+                tokens = null;
+                return false;
+            }
+
+            return true;
+        }
+
+        Replay replay = ReplayDecoder.Decode(replayData);
+        validation = ValidateDecodedReplay(replay, rejectAutoMods);
+
+        if (!validation.IsValid)
+        {
+            tokens = null;
+            return false;
+        }
+
+        tokens = BuildTokensFromReplay(replay);
+
+        if (tokens.RawFrames.Length == 0)
+        {
+            validation = new ReplayValidationResult(false, "Replay contains no gameplay frames after sanitization");
+            tokens = null;
+            return false;
+        }
+
+        return true;
     }
 
     public ReplayTokens CreateTokensParallel(Stream replayData)
     {
-        Replay replay = ReplayDecoder.Decode(replayData);
-        List<ReplayFrame> frames = replay.ReplayFrames;
-
-        int totalChunks = (int)Math.Ceiling((float)frames.Count / _model.Config.StepsPerChunk);
-        // include the first chunk being 1000 frames instead of 500 (-size, +1)
-        //int totalChunks = (int)Math.Ceiling((frames.Count - _model.Config.StepsPerChunk) / (float)_model.Config.StepOverlay) + 1;
-        float[] inputs = new float[totalChunks * _model.Config.TotalFeatureSizePerChunk];
-
-        ScalerValues mean = _model.Config.StandardMean;
-        ScalerValues std = _model.Config.StandardDeviation;
-        Parallel.For(0, frames.Count, index =>
+        if (IsTextReplayStream(replayData))
         {
-            ProcessFrame(index, frames, inputs, ref mean, ref std);
-        });
+            if (!TextReplayDecoder.TryDecode(replayData, out List<ReplayFrame> textFrames, out ReplayValidationResult validation))
+                throw new InvalidDataException(validation.ValidationError ?? "Invalid text replay file");
 
+            return BuildTokensFromFrames(textFrames);
+        }
+
+        Replay replay = ReplayDecoder.Decode(replayData);
+        return BuildTokensFromReplay(replay);
+    }
+
+    static bool IsTextReplayStream(Stream stream)
+    {
+        if (stream is FileStream fs)
+        {
+            if (fs.Name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (fs.Name.EndsWith(".osr", StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        if (!stream.CanSeek)
+            return false;
+
+        long originalPosition = stream.Position;
+        try
+        {
+            Span<byte> prefix = stackalloc byte[16];
+            int read = stream.Read(prefix);
+            if (read == 0)
+                return false;
+
+            int offset = 0;
+
+            // UTF-8 BOM
+            if (read >= 3 && prefix[0] == 0xEF && prefix[1] == 0xBB && prefix[2] == 0xBF)
+                offset = 3;
+
+            while (offset < read && (prefix[offset] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n'))
+                offset++;
+
+            if (offset >= read)
+                return false;
+
+            byte first = prefix[offset];
+            return first == (byte)'-' || (first >= (byte)'0' && first <= (byte)'9');
+        }
+        finally
+        {
+            stream.Position = originalPosition;
+        }
+    }
+
+    static ReplayTokens BuildTokensFromReplay(Replay replay)
+    {
         return new ReplayTokens
         {
-            Tokens = inputs,
+            RawFrames = ReplayFeatureExtractor.SanitizeFrames(replay.ReplayFrames),
+            Mods = replay.Mods,
+            PlayerHash = ReplayFeatureExtractor.HashStringFnv1a(replay.PlayerName),
+            BeatmapHash = ReplayFeatureExtractor.HashStringFnv1a(replay.BeatmapMD5Hash)
         };
     }
 
-    void ProcessFrame(int index, List<ReplayFrame> frames, float[] inputs,
-        ref ScalerValues scalerMean, ref ScalerValues scalerStd)
+    static ReplayTokens BuildTokensFromFrames(IReadOnlyList<ReplayFrame> frames)
     {
-        ReplayFrame currentFrame = frames[index];
-        float deltaX = currentFrame.X;
-        float deltaY = currentFrame.Y;
-
-        if (index > 0)
+        return new ReplayTokens
         {
-            ReplayFrame lastFrame = frames[index - 1];
-            deltaX -= lastFrame.X;
-            deltaY -= lastFrame.Y;
-        }
-
-        int indexMain = index;
-        //int indexMain;
-        //int indexOverflow = -1;
-
-        //if (index < _model.Config.StepOverlay)
-        //{
-        //    indexMain = index;
-        //}
-        //else if (index < _model.Config.StepsPerChunk)
-        //{
-        //    indexMain = index;
-        //    indexOverflow = index + _model.Config.StepOverlay;
-        //}
-        //else
-        //{
-        //    int chunkIndex = (index - _model.Config.StepsPerChunk) / _model.Config.StepOverlay + 1;
-        //    int chunkOffset = index % _model.Config.StepOverlay;
-
-        //    indexMain = chunkIndex * _model.Config.StepsPerChunk + chunkOffset + _model.Config.StepOverlay;
-        //    indexOverflow = indexMain + _model.Config.StepOverlay;
-        //}
-
-        indexMain *= _model.Config.FeaturesPerStep;
-        //indexOverflow *= _model.Config.FeaturesPerStep;
-
-        inputs[indexMain + 0] = Normalize(currentFrame.TimeDiff, scalerMean.DeltaTime, scalerStd.DeltaTime);
-        inputs[indexMain + 1] = Normalize(currentFrame.X, scalerMean.X, scalerStd.X);
-        inputs[indexMain + 2] = Normalize(currentFrame.Y, scalerMean.Y, scalerStd.Y);
-        inputs[indexMain + 3] = Normalize(deltaX, scalerMean.DeltaX, scalerStd.DeltaX);
-        inputs[indexMain + 4] = Normalize(deltaY, scalerMean.DeltaY, scalerStd.DeltaY);
-        inputs[indexMain + 5] = GetKeyValue(currentFrame.StandardKeys);
-
-        //if (indexOverflow > -1 && indexOverflow < inputs.Length)
-        //{
-        //    inputs[indexOverflow + 0] = inputs[indexMain + 0];
-        //    inputs[indexOverflow + 1] = inputs[indexMain + 1];
-        //    inputs[indexOverflow + 2] = inputs[indexMain + 2];
-        //    inputs[indexOverflow + 3] = inputs[indexMain + 3];
-        //    inputs[indexOverflow + 4] = inputs[indexMain + 4];
-        //    inputs[indexOverflow + 5] = inputs[indexMain + 5];
-        //}
-    }
-
-    static float GetKeyValue(StandardKeys keys)
-    {
-        switch (keys)
-        {
-            case StandardKeys.M1:
-                return 0f;
-
-            case StandardKeys.M1 | StandardKeys.M2:
-                return 1f;
-
-            case StandardKeys.M2:
-                return 2f;
-
-            default:
-                return 3f;
-        }
+            RawFrames = ReplayFeatureExtractor.SanitizeFrames(frames),
+            Mods = Mods.None,
+            PlayerHash = 0UL,
+            BeatmapHash = 0UL
+        };
     }
 }

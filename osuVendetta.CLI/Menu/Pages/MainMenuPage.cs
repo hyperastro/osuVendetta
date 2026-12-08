@@ -1,67 +1,82 @@
-﻿using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
-using osuVendetta.Core.AntiCheat;
+﻿using osuVendetta.CLI.Services;
+using osuVendetta.CLI.UI;
+using osuVendetta.Core.Configuration;
 using Spectre.Console;
 
 namespace osuVendetta.CLI.Menu.Pages;
 
-public class MainMenuPage : MenuPage
+public sealed class MainMenuPage : MenuPage
 {
-    const string _TITLE = "Welcome to osu!Vendetta";
-    const string _RUN_INFERENCE_CHOICE = "Inference";
-    const string _RUN_BENCHMARK_CHOICE = "Benchmark";
-    const string _TRAININGS_CHOICE = "Training";
-    const string _SETTINGS_CHOICE = "Settings";
-    const string _CREATE_DATASET_CHOICE = "Create Dataset";
-    const string _EXIT_CHOICE = "Exit";
+    const string LoadWeightsChoice = "Load Weights    [gold1]Select a valid model checkpoint (.bin)[/]";
+    const string InferenceChoice = "Inference       [grey]Analyze .osr / .txt replay(s) with MIL timeline[/]";
+    const string BenchmarkChoice = "Benchmark       [grey]Evaluate Normal vs Relax directories[/]";
+    const string TrainingChoice = "Training        [grey]Train model with live metrics dashboard[/]";
+    const string CreateDatasetChoice = "Create Dataset  [grey]Build DatasetArchive v2 (.bin) from .osr / .txt folders[/]";
+    const string SettingsChoice = "Settings        [grey]Configure paths, thresholds & load weights[/]";
+    const string ExitChoice = "Exit";
 
-    string? _errorMessage;
+    readonly IModelSession _session;
 
-    public MainMenuPage()
+    public override string Title => "Main Menu";
+
+    public MainMenuPage(IModelSession session)
     {
+        _session = session;
     }
 
-    public override async Task<MenuPageResponse> DisplayAsync()
+    public override Task<MenuPageResponse> DisplayAsync(CancellationToken cancellationToken = default)
     {
-        if (!string.IsNullOrEmpty(_errorMessage))
+        ConsoleTheme.RenderPageHeader("Main Menu", _session, _session.DeviceStatusMessage);
+
+        bool hasLoadError = !string.IsNullOrEmpty(_session.LastLoadError);
+        if (hasLoadError)
         {
-            AnsiConsole.WriteLine(_errorMessage);
-            _errorMessage = null;
+            Panel errPanel = new Panel(new Markup($"[gold1]{Markup.Escape(_session.LastLoadError!)}[/]"))
+                .Header("[gold1 bold] Weights Notice [/]")
+                .Border(BoxBorder.Rounded)
+                .BorderStyle(new Style(Color.Gold1));
+
+            AnsiConsole.Write(errPanel);
+            AnsiConsole.WriteLine();
         }
 
-        string result = AnsiConsole.Prompt(new SelectionPrompt<string>()
-            .Title(_TITLE)
-            .AddChoices(_RUN_INFERENCE_CHOICE,
-                        _RUN_BENCHMARK_CHOICE,
-                        _TRAININGS_CHOICE,
-                        _CREATE_DATASET_CHOICE,
-                        _SETTINGS_CHOICE,
-                        _EXIT_CHOICE));
+        List<string> choices = [];
+        if (hasLoadError)
+            choices.Add(LoadWeightsChoice);
 
+        choices.AddRange([
+            InferenceChoice,
+            BenchmarkChoice,
+            TrainingChoice,
+            CreateDatasetChoice,
+            SettingsChoice,
+            ExitChoice
+        ]);
 
-        switch (result)
-        { 
-            case _RUN_INFERENCE_CHOICE:
-                return MenuPageResponse.NextPage<InferenceMenuPage>();
+        string choice = AnsiConsole.Prompt(
+            new SelectionPrompt<string>()
+                .Title("[cyan1 bold]Select an action:[/]")
+                .HighlightStyle(new Style(Color.Cyan1, decoration: Decoration.Bold))
+                .AddChoices(choices));
 
-            case _RUN_BENCHMARK_CHOICE:
-                return MenuPageResponse.NextPage<BenchmarkMenuPage>();
-
-            case _SETTINGS_CHOICE:
-                _errorMessage = "Settings not yet implemented";
-                return MenuPageResponse.Retry();
-
-            case _TRAININGS_CHOICE:
-                return MenuPageResponse.NextPage<TrainingMenuPage>();
-
-            case _CREATE_DATASET_CHOICE:
-                return MenuPageResponse.NextPage<CreateDatasetPage>();
-
-            case _EXIT_CHOICE:
-                return MenuPageResponse.Exit();
-
-            default:
-                return MenuPageResponse.Retry();
+        if (choice == LoadWeightsChoice)
+        {
+            CLIConfig config = BaseConfig.Load<CLIConfig>();
+            ConsolePrompts.PromptAndLoadWeights(_session, config, offerSaveToConfig: true);
+            return Task.FromResult(MenuPageResponse.Retry());
         }
+
+        MenuPageResponse response = choice switch
+        {
+            InferenceChoice => MenuPageResponse.NextPage<InferenceMenuPage>(),
+            BenchmarkChoice => MenuPageResponse.NextPage<BenchmarkMenuPage>(),
+            TrainingChoice => MenuPageResponse.NextPage<TrainingMenuPage>(),
+            CreateDatasetChoice => MenuPageResponse.NextPage<CreateDatasetPage>(),
+            SettingsChoice => MenuPageResponse.NextPage<SettingsMenuPage>(),
+            ExitChoice => MenuPageResponse.Exit(),
+            _ => MenuPageResponse.Retry()
+        };
+
+        return Task.FromResult(response);
     }
 }

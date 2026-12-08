@@ -7,7 +7,7 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "osuVendetta.CLI", "osuVende
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "osuVendetta.Core", "osuVendetta.Core\osuVendetta.Core.csproj", "{CF33738F-864E-474E-99DC-EF8776A300B3}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "osuVendetta.AntiCheatModel128x3", "osuVendetta.AntiCheatModel128x3\osuVendetta.AntiCheatModel128x3.csproj", "{172244FE-AA2F-4647-8396-B42D90D85EA7}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "osuVendetta.VendettaNet", "osuVendetta.VendettaNet\osuVendetta.VendettaNet.csproj", "{172244FE-AA2F-4647-8396-B42D90D85EA7}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Solution Items", "Solution Items", "{CBE7F794-4746-4148-AEF5-893A09555D35}"
 EndProject
@@ -75,8 +75,8 @@ Global
 		{172244FE-AA2F-4647-8396-B42D90D85EA7}.Release-Linux-Cuda|x64.Build.0 = Release-Linux-Cuda|x64
 		{172244FE-AA2F-4647-8396-B42D90D85EA7}.Release-Win-Cpu|x64.ActiveCfg = Release-Win-Cpu|x64
 		{172244FE-AA2F-4647-8396-B42D90D85EA7}.Release-Win-Cpu|x64.Build.0 = Release-Win-Cpu|x64
-		{172244FE-AA2F-4647-8396-B42D90D85EA7}.Release-Win-Cuda|x64.ActiveCfg = Release-Linux-Cpu|x64
-		{172244FE-AA2F-4647-8396-B42D90D85EA7}.Release-Win-Cuda|x64.Build.0 = Release-Linux-Cpu|x64
+		{172244FE-AA2F-4647-8396-B42D90D85EA7}.Release-Win-Cuda|x64.ActiveCfg = Release-Win-Cuda|x64
+		{172244FE-AA2F-4647-8396-B42D90D85EA7}.Release-Win-Cuda|x64.Build.0 = Release-Win-Cuda|x64
 		{9519D16D-AF01-4CD3-9DE0-529700CF919F}.Debug-Linux-Cpu|x64.ActiveCfg = Debug-Linux-Cpu|x64
 		{9519D16D-AF01-4CD3-9DE0-529700CF919F}.Debug-Linux-Cpu|x64.Build.0 = Debug-Linux-Cpu|x64
 		{9519D16D-AF01-4CD3-9DE0-529700CF919F}.Debug-Linux-Cuda|x64.ActiveCfg = Debug-Linux-Cuda|x64
@@ -93,22 +93,22 @@ Global
 		{9519D16D-AF01-4CD3-9DE0-529700CF919F}.Release-Win-Cpu|x64.Build.0 = Release-Win-Cpu|x64
 		{9519D16D-AF01-4CD3-9DE0-529700CF919F}.Release-Win-Cuda|x64.ActiveCfg = Release-Win-Cuda|x64
 		{9519D16D-AF01-4CD3-9DE0-529700CF919F}.Release-Win-Cuda|x64.Build.0 = Release-Win-Cuda|x64
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Linux-Cpu|x64.ActiveCfg = Debug|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Linux-Cpu|x64.Build.0 = Debug|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Linux-Cuda|x64.ActiveCfg = Debug|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Linux-Cuda|x64.Build.0 = Debug|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Win-Cpu|x64.ActiveCfg = Debug|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Win-Cpu|x64.Build.0 = Debug|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Win-Cuda|x64.ActiveCfg = Debug|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Win-Cuda|x64.Build.0 = Debug|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Linux-Cpu|x64.ActiveCfg = Release|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Linux-Cpu|x64.Build.0 = Release|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Linux-Cuda|x64.ActiveCfg = Release|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Linux-Cuda|x64.Build.0 = Release|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Win-Cpu|x64.ActiveCfg = Release|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Win-Cpu|x64.Build.0 = Release|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Win-Cuda|x64.ActiveCfg = Release|Any CPU
-		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Win-Cuda|x64.Build.0 = Release|Any CPU
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Linux-Cpu|x64.ActiveCfg = Debug-Linux-Cpu|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Linux-Cpu|x64.Build.0 = Debug-Linux-Cpu|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Linux-Cuda|x64.ActiveCfg = Debug-Linux-Cuda|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Linux-Cuda|x64.Build.0 = Debug-Linux-Cuda|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Win-Cpu|x64.ActiveCfg = Debug-Win-Cpu|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Win-Cpu|x64.Build.0 = Debug-Win-Cpu|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Win-Cuda|x64.ActiveCfg = Debug-Win-Cuda|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Debug-Win-Cuda|x64.Build.0 = Debug-Win-Cuda|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Linux-Cpu|x64.ActiveCfg = Release-Linux-Cpu|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Linux-Cpu|x64.Build.0 = Release-Linux-Cpu|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Linux-Cuda|x64.ActiveCfg = Release-Linux-Cuda|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Linux-Cuda|x64.Build.0 = Release-Linux-Cuda|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Win-Cpu|x64.ActiveCfg = Release-Win-Cpu|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Win-Cpu|x64.Build.0 = Release-Win-Cpu|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Win-Cuda|x64.ActiveCfg = Release-Win-Cuda|x64
+		{AC664E47-093B-4186-BF92-83AC41F1B07F}.Release-Win-Cuda|x64.Build.0 = Release-Win-Cuda|x64
 		{763E44B2-6760-4952-8872-DE17777BF759}.Debug-Linux-Cpu|x64.ActiveCfg = Debug|Any CPU
 		{763E44B2-6760-4952-8872-DE17777BF759}.Debug-Linux-Cpu|x64.Build.0 = Debug|Any CPU
 		{763E44B2-6760-4952-8872-DE17777BF759}.Debug-Linux-Cuda|x64.ActiveCfg = Debug|Any CPU

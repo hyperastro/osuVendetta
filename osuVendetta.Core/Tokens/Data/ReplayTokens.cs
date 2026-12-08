@@ -1,11 +1,17 @@
-﻿using osuVendetta.Core.AntiCheat;
+﻿using OsuParsers.Enums;
+using osuVendetta.Core.AntiCheat;
 
 namespace osuVendetta.Core.Replays.Data;
 
 /// <summary>
-/// Input tokens for the <see cref="IAntiCheatModel"/>
+/// Sanitized osu! replay frames and header metadata consumed by <see cref="IAntiCheatModel"/>.
 /// </summary>
 public class ReplayTokens
 {
-    public required float[] Tokens { get; set; }
+    public RawReplayFrame[] RawFrames { get; set; } = [];
+    public Mods Mods { get; set; } = Mods.None;
+    public ulong PlayerHash { get; set; }
+    public ulong BeatmapHash { get; set; }
+
+    public bool HasFrames => RawFrames.Length > 0;
 }

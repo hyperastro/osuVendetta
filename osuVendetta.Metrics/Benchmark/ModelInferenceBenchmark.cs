@@ -1,23 +1,18 @@
 ﻿using BenchmarkDotNet.Attributes;
-using osuVendetta;
 using osuVendetta.CLI;
 using osuVendetta.Core.Anticheat.Data;
-using osuVendetta.Core.AntiCheat;
 using osuVendetta.Core.Configuration;
 using osuVendetta.Core.Replays;
 using osuVendetta.Core.Replays.Data;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+using osuVendetta.Core.Utility;
+using osuVendetta.VendettaNet;
 
 namespace osuVendetta.Metrics.Benchmark;
 
 public class ModelInferenceBenchmark
 {
 #nullable disable // See Setup()
-    AntiCheatModel128x3.AntiCheatModel128x3 _antiCheatModel;
+    VendettaNetModel _antiCheatModel;
     ReplayProcessor _replayProcessor;
     ReplayTokens _replayTokens;
     CLIConfig _config;
@@ -27,12 +22,15 @@ public class ModelInferenceBenchmark
     public void Setup()
     {
         _config = BaseConfig.Load<CLIConfig>();
-        _antiCheatModel = new AntiCheatModel128x3.AntiCheatModel128x3();
-        _antiCheatModel.SetDevice(TorchSharp.DeviceType.CUDA);
+        _antiCheatModel = new VendettaNetModel();
+        _antiCheatModel.SetDevice(TorchDeviceHelper.GetConfiguredDevice());
 
-        using FileStream modelStream = File.OpenRead(_config.ModelPath);
-        using BinaryReader reader = new BinaryReader(modelStream);
-        _antiCheatModel.Load(reader);
+        if (!string.IsNullOrEmpty(_config.ModelPath) && File.Exists(_config.ModelPath))
+        {
+            using FileStream modelStream = File.OpenRead(_config.ModelPath);
+            using BinaryReader reader = new BinaryReader(modelStream);
+            _antiCheatModel.Load(reader);
+        }
 
         _replayProcessor = new ReplayProcessor(_antiCheatModel);
 

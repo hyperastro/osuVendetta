@@ -1,71 +1,58 @@
-﻿using osuVendetta.Core.Replays;
-using osuVendetta.Core.Replays.Data;
-using System.Collections;
-using TorchSharp.Modules;
+﻿using System.Collections;
 
 namespace osuVendetta.Core.IO.Dataset;
 
-public class ReplayDatasetEnumerator : IEnumerator
+public class ReplayDatasetEnumerator : IEnumerator<ReplayDatasetEntry>
 {
-    public object? Current { get; private set; }
+    public ReplayDatasetEntry Current { get; private set; } = null!;
+    object IEnumerator.Current => Current;
 
-    int _currentIndex;
-
-    readonly DatasetArchive _datasetArchive;
+    readonly IReplayDatasetProvider _provider;
     readonly bool _shuffle;
-    readonly HashSet<int> _usedIndices;
+    readonly int[] _order;
+    int _position = -1;
 
-    public ReplayDatasetEnumerator(DatasetArchive datasetArchive, bool shuffle)
+    public ReplayDatasetEnumerator(IReplayDatasetProvider provider, bool shuffle)
     {
-        _datasetArchive = datasetArchive;
+        _provider = provider;
         _shuffle = shuffle;
-        _usedIndices = new HashSet<int>();
+        _order = new int[provider.TotalReplays];
+        BuildOrder();
+    }
+
+    void BuildOrder()
+    {
+        for (int i = 0; i < _order.Length; i++)
+            _order[i] = i;
+
+        if (_shuffle)
+        {
+            // O(N) Fisher-Yates shuffle
+            for (int i = _order.Length - 1; i > 0; i--)
+            {
+                int j = Random.Shared.Next(i + 1);
+                (_order[i], _order[j]) = (_order[j], _order[i]);
+            }
+        }
     }
 
     public bool MoveNext()
     {
-        if (_shuffle)
-        {
-            if (_usedIndices.Count == _datasetArchive.Count)
-            {
-                Reset();
-                return false;
-            }
+        _position++;
+        if (_position >= _order.Length)
+            return false;
 
-            do
-            {
-                _currentIndex = Random.Shared.Next(0, _datasetArchive.Count);
-            }
-            while (_usedIndices.Contains(_currentIndex));
-
-            _usedIndices.Add(_currentIndex);
-            ReadEntry();
-
-            return true;
-        }
-        else
-        {
-            if (_currentIndex == _datasetArchive.Count)
-            {
-                Reset();
-                return false;
-            }
-
-            _currentIndex++;
-            ReadEntry();
-
-            return true;
-        }
+        Current = _provider.GetReplay(_order[_position]);
+        return true;
     }
 
     public void Reset()
     {
-        _currentIndex = 0;
-        _usedIndices.Clear();
+        _position = -1;
+        BuildOrder();
     }
 
-    void ReadEntry()
+    public void Dispose()
     {
-        Current = _datasetArchive[_currentIndex];
     }
 }

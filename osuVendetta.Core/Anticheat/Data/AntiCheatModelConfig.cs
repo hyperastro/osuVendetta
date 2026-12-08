@@ -2,9 +2,6 @@
 
 public class AntiCheatModelConfig
 {
-    /// <summary>
-    /// <inheritdoc cref="AntiCheatModelVersion"/>
-    /// </summary>
     public required AntiCheatModelVersion Version { get; set; }
 
     public required int HiddenSize { get; set; }
@@ -14,27 +11,32 @@ public class AntiCheatModelConfig
     public required double Dropout { get; set; }
 
     /// <summary>
-    /// Amount of steps per chunk
+    /// Number of frames per sliding window.
     /// </summary>
     public required int StepsPerChunk { get; set; }
+
     /// <summary>
-    /// Overlay of last chunk into current chunk
+    /// Stride between consecutive sliding windows (256 = 50% overlap on 512-frame windows).
     /// </summary>
-    public required int StepOverlay { get; set; }
+    public int WindowStride { get; set; } = 256;
+
     /// <summary>
-    /// Features for each step
+    /// Number of engineered features per frame.
     /// </summary>
     public required int FeaturesPerStep { get; set; }
+
     /// <summary>
-    /// Total features contained in one chunk
+    /// Number of replay-level mod context features.
     /// </summary>
-    public int TotalFeatureSizePerChunk => StepsPerChunk * FeaturesPerStep;
+    public int ModContextSize { get; set; } = 6;
+
     /// <summary>
-    /// Value scaler for mean
+    /// Number of replays per training mini-batch.
     /// </summary>
-    public required ScalerValues StandardMean { get; set; }
+    public int TrainBatchSize { get; set; } = 16;
+
     /// <summary>
-    /// Value scaler for std
+    /// Maximum sliding windows sampled per replay during training (0 = all windows).
     /// </summary>
-    public required ScalerValues StandardDeviation { get; set; }
+    public int MaxWindowsPerReplayTrain { get; set; } = 16;
 }

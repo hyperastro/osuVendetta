@@ -8,6 +8,19 @@
     <Configurations>Debug-Linux-Cuda;Debug-Linux-Cpu;Debug-Win-Cpu;Debug-Win-Cuda;Release-Linux-Cpu;Release-Linux-Cuda;Release-Win-Cpu;Release-Win-Cuda</Configurations>
     <Platforms>x64</Platforms>
   </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release-Win-Cuda'">
+    <DefineConstants>$(DefineConstants);RELEASE_WIN_CUDA</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release-Win-Cpu'">
+    <DefineConstants>$(DefineConstants);RELEASE_WIN_CPU</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release-Linux-Cuda'">
+    <DefineConstants>$(DefineConstants);RELEASE_LINUX_CUDA</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release-Linux-Cpu'">
+    <DefineConstants>$(DefineConstants);RELEASE_LINUX_CPU</DefineConstants>
+  </PropertyGroup>
   
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release-Win-Cuda|AnyCPU'">
     <Optimize>True</Optimize>
@@ -56,9 +69,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\osuVendetta.AntiCheatModel128x3\osuVendetta.AntiCheatModel128x3.csproj" />
     <ProjectReference Include="..\osuVendetta.CLI\osuVendetta.CLI.csproj" />
     <ProjectReference Include="..\osuVendetta.Core\osuVendetta.Core.csproj" />
+    <ProjectReference Include="..\osuVendetta.VendettaNet\osuVendetta.VendettaNet.csproj" />
   </ItemGroup>
 
 </Project>

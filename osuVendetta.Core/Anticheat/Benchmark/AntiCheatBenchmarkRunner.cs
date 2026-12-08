@@ -1,11 +1,11 @@
-﻿using OsuParsers.Decoders;
-using OsuParsers.Replays;
-using osuVendetta.Core.Anticheat.Benchmark.Data;
+﻿using osuVendetta.Core.Anticheat.Benchmark.Data;
 using osuVendetta.Core.Anticheat.Data;
 using osuVendetta.Core.AntiCheat;
 using osuVendetta.Core.Replays;
 using osuVendetta.Core.Replays.Data;
 using osuVendetta.Core.Utility;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 
 namespace osuVendetta.Core.Anticheat.Benchmark;
 
@@ -22,45 +22,49 @@ public class AntiCheatBenchmarkRunner : IAntiCheatBenchmarkRunner
 
     public AntiCheatBenchmarkResult Run(AntiCheatBenchmarkSettings settings, IProgressReporter progressReporter)
     {
-        //List<AntiCheatBenchmarkReplayResult> results = new List<AntiCheatBenchmarkReplayResult>();
-        Dictionary<DirectoryInfo, (AntiCheatBenchmarkDirectorySetting, List<FileInfo>)> replays = new Dictionary<DirectoryInfo, (AntiCheatBenchmarkDirectorySetting, List<FileInfo>)>();
-
+        List<(AntiCheatBenchmarkDirectorySetting Setting, List<FileInfo> Files)> work = new(settings.DirectorySettings.Length);
         int totalFiles = 0;
 
         for (int i = 0; i < settings.DirectorySettings.Length; i++)
         {
-            List<FileInfo> files = new List<FileInfo>();
+            AntiCheatBenchmarkDirectorySetting dirSetting = settings.DirectorySettings[i];
+            List<FileInfo> files = dirSetting.Directory.Exists
+                ? ReplayProcessor.EnumerateReplayFiles(dirSetting.Directory).ToList()
+                : [];
 
-            foreach (FileInfo file in settings.DirectorySettings[i].Directory.EnumerateFiles("*.osr", SearchOption.AllDirectories))
-                files.Add(file);
-
-            replays[settings.DirectorySettings[i].Directory] = (settings.DirectorySettings[i], files);
+            work.Add((dirSetting, files));
             totalFiles += files.Count;
         }
 
-        progressReporter.SetMaxProgress(totalFiles);
-        progressReporter.SetProgressTitle($"Processing replays (total: {totalFiles})");
+        progressReporter.SetMaxProgress(Math.Max(1, totalFiles));
+        progressReporter.SetProgressTitle($"Benchmarking replays (0/{totalFiles})");
 
-        //Dictionary<DirectoryInfo, AntiCheatBenchmarkDirectoryResult> results = new Dictionary<DirectoryInfo, AntiCheatBenchmarkDirectoryResult>();
-        List<AntiCheatBenchmarkDirectoryResult> results = new List<AntiCheatBenchmarkDirectoryResult>();
+        List<AntiCheatBenchmarkDirectoryResult> results = new(work.Count);
+        int completedCount = 0;
 
-        foreach (DirectoryInfo dir in replays.Keys)
+        foreach ((AntiCheatBenchmarkDirectorySetting setting, List<FileInfo> files) in work)
         {
-            (AntiCheatBenchmarkDirectorySetting setting, List<FileInfo> files) = replays[dir];
-            List<AntiCheatBenchmarkReplayResult> replayResults = new List<AntiCheatBenchmarkReplayResult>();
+            string label = string.IsNullOrWhiteSpace(setting.Label) ? setting.Directory.Name : setting.Label;
+            ConcurrentBag<AntiCheatBenchmarkReplayResult> replayResults = [];
 
             Parallel.ForEach(files, replayFile =>
             {
                 AntiCheatBenchmarkReplayResult? result = RunInference(replayFile, setting);
+                int done = Interlocked.Increment(ref completedCount);
+
                 progressReporter.Increment();
+                if (done == totalFiles || done % 8 == 0)
+                    progressReporter.SetProgressTitle($"Benchmarking [{label}] ({done}/{totalFiles})");
 
-                if (result is null)
-                    return;
-
-                replayResults.Add(result);
+                if (result is not null)
+                    replayResults.Add(result);
             });
 
-            results.Add(new AntiCheatBenchmarkDirectoryResult(dir, replayResults.ToArray()));
+            results.Add(new AntiCheatBenchmarkDirectoryResult(
+                setting.Directory,
+                replayResults.ToArray(),
+                totalFilesFound: files.Count,
+                label: label));
         }
 
         return new AntiCheatBenchmarkResult(results.ToArray());
@@ -68,32 +72,24 @@ public class AntiCheatBenchmarkRunner : IAntiCheatBenchmarkRunner
 
     AntiCheatBenchmarkReplayResult? RunInference(FileInfo file, AntiCheatBenchmarkDirectorySetting setting)
     {
-        // TODO: replaydecoder closes the file after reading once? need to check
-        FileStream replayStream = File.OpenRead(file.FullName);
         try
         {
-            ReplayValidationResult validation = _replayProcessor.IsValidReplay(replayStream);
-
-            if (!validation.IsValid)
+            Stopwatch sw = Stopwatch.StartNew();
+            using FileStream replayStream = File.OpenRead(file.FullName);
+            if (!_replayProcessor.TryCreateTokens(replayStream, out ReplayTokens? tokens, out _) || tokens is null)
                 return null;
-        }
-        finally
-        {
-            replayStream.Dispose();
-        }
-        
-        try
-        {
-            replayStream = File.OpenRead(file.FullName);
-            ReplayTokens tokens = _replayProcessor.CreateTokensParallel(replayStream);
+
             AntiCheatModelResult result = _antiCheatModel.RunInference(tokens);
+            sw.Stop();
+
+            if (setting.DetailedResultProcessor is not null)
+                return setting.DetailedResultProcessor(file, result, sw.Elapsed.TotalMilliseconds);
 
             return setting.ResultProcessor(result);
         }
-        finally
+        catch
         {
-            replayStream.Dispose();
+            return null;
         }
-
     }
 }

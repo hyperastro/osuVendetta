@@ -7,157 +7,154 @@ using Spectre.Console;
 namespace osuVendetta.CLI.Services;
 
 /// <summary>
-/// Service responsible for handling the menu
+/// Interactive page navigation host managing menu lifecycle and DI scopes.
 /// </summary>
-public class MenuService : IHostedService
+public sealed class MenuService : BackgroundService
 {
-    readonly Stack<(MenuPage, IServiceScope)> _pageStack;
+    readonly Stack<(MenuPage Page, IServiceScope Scope)> _pageStack = new();
     readonly IServiceProvider _serviceProvider;
     readonly IHostApplicationLifetime _lifetime;
 
     public MenuService(IServiceProvider serviceProvider, IHostApplicationLifetime lifetime)
     {
-        _pageStack = new Stack<(MenuPage, IServiceScope)>();
         _serviceProvider = serviceProvider;
         _lifetime = lifetime;
     }
 
-    /// <summary>
-    /// Displays the menu
-    /// </summary>
-    /// <returns>True if we should exit</returns>
-    /// <exception cref="InvalidOperationException"></exception>
-    /// <exception cref="NullReferenceException"></exception>
-    public async Task<bool> Display()
+    public async Task<bool> DisplayAsync(CancellationToken cancellationToken)
     {
         (MenuPage currentPage, _) = _pageStack.Peek();
 
         AnsiConsole.Clear();
 
-        MenuPageResponse? pageResponse = await currentPage.DisplayAsync();
+        MenuPageResponse pageResponse;
+        try
+        {
+            pageResponse = await currentPage.DisplayAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RenderPageException(currentPage.Title, ex);
+            pageResponse = _pageStack.Count > 1
+                ? MenuPageResponse.PreviousPage()
+                : MenuPageResponse.Retry();
+        }
 
         switch (pageResponse.ResponseType)
         {
-            default:
-                throw new InvalidOperationException($"Unkown response: {pageResponse.ResponseType}");
-
             case MenuPageResponseType.ToMainMenu:
                 NavigateToMainMenu();
-                break;
+                return false;
 
             case MenuPageResponseType.Retry:
-                break;
+                return false;
 
             case MenuPageResponseType.PreviousPage:
                 NavigateBack();
-                break;
+                return false;
 
             case MenuPageResponseType.NextPage:
                 if (pageResponse.NextMenuPageType is null)
-                    throw new NullReferenceException("Next menu page cannot be null");
+                    throw new InvalidOperationException("NextMenuPageType cannot be null when ResponseType is NextPage.");
 
                 NavigateTo(pageResponse.NextMenuPageType);
-                break;
+                return false;
 
             case MenuPageResponseType.Exit:
                 _lifetime.StopApplication();
                 return true;
-        }
 
-        return false;
+            default:
+                throw new InvalidOperationException($"Unknown menu response: {pageResponse.ResponseType}");
+        }
     }
 
-    /// <summary>
-    /// Navigates to the previous page
-    /// </summary>
     public void NavigateBack()
     {
-        if (_pageStack.Count == 1)
+        if (_pageStack.Count <= 1)
             return;
 
-        (MenuPage page, IServiceScope scope) = _pageStack.Pop();
+        (_, IServiceScope scope) = _pageStack.Pop();
         scope.Dispose();
     }
 
-    /// <summary>
-    /// <inheritdoc cref="NavigateTo{TMenuPage}()"/>
-    /// </summary>
-    /// <param name="menuPageType">Menu page type</param>
-    /// <exception cref="InvalidOperationException"></exception>
     public void NavigateTo(Type menuPageType)
     {
         IServiceScope serviceScope = _serviceProvider.CreateScope();
-        MenuPage menuPage;
 
         try
         {
-            menuPage = (MenuPage)ActivatorUtilities.CreateInstance(serviceScope.ServiceProvider, menuPageType);
+            MenuPage menuPage = (MenuPage)ActivatorUtilities.CreateInstance(serviceScope.ServiceProvider, menuPageType);
             _pageStack.Push((menuPage, serviceScope));
         }
-        catch (Exception)
+        catch
         {
             serviceScope.Dispose();
             throw;
         }
     }
 
-    /// <summary>
-    /// Navigates to the next page
-    /// </summary>
-    /// <typeparam name="TMenuPage">Menu page type</typeparam>
     public void NavigateTo<TMenuPage>()
         where TMenuPage : MenuPage
     {
         NavigateTo(typeof(TMenuPage));
     }
 
-    /// <summary>
-    /// Returns to the main menu
-    /// </summary>
     public void NavigateToMainMenu()
     {
         while (_pageStack.Count > 1)
-            _pageStack.Pop();
+        {
+            (_, IServiceScope scope) = _pageStack.Pop();
+            scope.Dispose();
+        }
     }
 
-    public async Task StartAsync(CancellationToken cancellationToken)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _lifetime.ApplicationStarted.Register(async () => await RunMenuAsync());
-    }
-
-    public Task StopAsync(CancellationToken cancellationToken)
-    {
-        return Task.CompletedTask;
-    }
-
-    /// <summary>
-    /// Runs the menu loop
-    /// </summary>
-    /// <param name="cancellationToken"></param>
-    /// <returns></returns>
-    async Task RunMenuAsync()
-    {
-        // let the system fire up fully before running the system, not sure if there is a better way
-        await Task.Delay(15);
-
-        Console.WriteLine("RunMenu");
-
         try
         {
-            AnsiConsole.Foreground = Color.Cyan3;
-            AnsiConsole.Background = Color.Black;
+            // Yield once so startup hosted services complete cleanly before first render
+            await Task.Yield();
 
             NavigateTo<MainMenuPage>();
 
             bool shouldExit = false;
-            while (!shouldExit)
+            while (!shouldExit && !stoppingToken.IsCancellationRequested)
             {
-                shouldExit = await Display();
+                shouldExit = await DisplayAsync(stoppingToken);
             }
         }
         finally
         {
+            DisposeAllPages();
             _lifetime.StopApplication();
         }
+    }
+
+    void DisposeAllPages()
+    {
+        while (_pageStack.Count > 0)
+        {
+            (_, IServiceScope scope) = _pageStack.Pop();
+            scope.Dispose();
+        }
+    }
+
+    static void RenderPageException(string pageTitle, Exception ex)
+    {
+        AnsiConsole.WriteLine();
+        Panel panel = new Panel(
+            new Markup($"[red bold]{Markup.Escape(ex.GetType().Name)}:[/] {Markup.Escape(ex.Message)}"))
+            .Header($"[red bold] Error in {Markup.Escape(pageTitle)} [/]")
+            .Border(BoxBorder.Rounded)
+            .BorderStyle(new Style(Color.Red));
+
+        AnsiConsole.Write(panel);
+        AnsiConsole.MarkupLine("[grey]Press Enter to return...[/]");
+        Console.ReadLine();
     }
 }

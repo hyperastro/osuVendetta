@@ -1,4 +1,6 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+﻿using osuVendetta.CLI.Services;
+using osuVendetta.CLI.UI;
+using osuVendetta.CLI.UI.Renderers;
 using osuVendetta.Core.Anticheat.Benchmark;
 using osuVendetta.Core.Anticheat.Benchmark.Data;
 using osuVendetta.Core.Anticheat.Data;
@@ -6,123 +8,372 @@ using osuVendetta.Core.Configuration;
 using osuVendetta.Core.Utility;
 using Spectre.Console;
 using System.Diagnostics;
-using System.Diagnostics.Tracing;
 
 namespace osuVendetta.CLI.Menu.Pages;
 
-public class BenchmarkMenuPage : MenuPage
+public sealed class BenchmarkMenuPage : MenuPage
 {
-    readonly IAntiCheatBenchmarkRunner _antiCheatBenchmarkRunner;
+    readonly IAntiCheatBenchmarkRunner _benchmarkRunner;
+    readonly IModelSession _session;
 
-    public BenchmarkMenuPage(IAntiCheatBenchmarkRunner antiCheatBenchmarkRunner)
+    public override string Title => "Benchmark";
+
+    public BenchmarkMenuPage(IAntiCheatBenchmarkRunner benchmarkRunner, IModelSession session)
     {
-        _antiCheatBenchmarkRunner = antiCheatBenchmarkRunner;
+        _benchmarkRunner = benchmarkRunner;
+        _session = session;
     }
 
-    public override async Task<MenuPageResponse> DisplayAsync()
-    {
-        AnsiConsole.WriteLine("Running benchmark...");
-
-        AntiCheatBenchmarkResult? result = null;
-
-        Stopwatch stopwatch = new Stopwatch();
-        await AnsiConsole.Progress().StartAsync(async progressContext =>
-        {
-            ProgressTask progress = progressContext.AddTask("Processing Replays");
-            ProgressReporter progressReporter = new ProgressReporter(
-                value => progress.Increment(value),
-                value => progress.Value(value),
-                value => progress.MaxValue(value),
-                title => progress.Description(title));
-
-            AntiCheatBenchmarkSettings settings = CreateDefaultSettings();
-
-            stopwatch.Start();
-            result = await Task.Run(() => _antiCheatBenchmarkRunner.Run(settings, progressReporter));
-            stopwatch.Stop();
-        });
-
-        AnsiConsole.Clear();
-        AnsiConsole.WriteLine("Finished benchmark");
-
-        Table table = new Table()
-            .Title("Benchmark Result")
-            .AddColumns(new TableColumn("Path"),
-                        new TableColumn("Processed Replays")
-                            .Alignment(Justify.Right),
-                        new TableColumn("Accuracy")
-                            .Alignment(Justify.Right));
-
-        int totalFiles = 0;
-
-        if (result is not null)
-        {
-            for (int i = 0; i < result.DirectoryResults.Length; i++)
-            {
-                string accuracyStr = (result.DirectoryResults[i].Accuracy * 100).ToString("N2").PadLeft(6, ' ');
-
-                table.AddRow($"{result.DirectoryResults[i].Directory.FullName}",
-                             $"{result.DirectoryResults[i].ReplayResults.Length}",
-                             $"{accuracyStr} %");
-
-                totalFiles += result.DirectoryResults[i].ReplayResults.Length;
-            }
-        }
-
-        AnsiConsole.Write(table);
-
-        table = new Table()
-            .AddColumns(new TableColumn("Time total (in seconds)")
-                            .Alignment(Justify.Right),
-                        new TableColumn("Time average (in seconds")
-                            .Alignment(Justify.Right),
-                        new TableColumn("Total Processed Replays")
-                            .Alignment(Justify.Right))
-            .AddRow($"{stopwatch.Elapsed.TotalSeconds:n4}",
-                    $"{(stopwatch.Elapsed.TotalSeconds / totalFiles):n4}",
-                    $"{totalFiles}");
-
-        AnsiConsole.Write(table);
-
-        AnsiConsole.WriteLine("Press \"Enter\" to return");
-
-        Console.ReadLine();
-
-        return MenuPageResponse.PreviousPage();
-    }
-
-    AntiCheatBenchmarkSettings CreateDefaultSettings()
+    public override async Task<MenuPageResponse> DisplayAsync(CancellationToken cancellationToken = default)
     {
         CLIConfig config = BaseConfig.Load<CLIConfig>();
+        float threshold = Math.Clamp(config.ClassificationThreshold, 0.01f, 0.99f);
+
+        ConsoleTheme.RenderPageHeader("Model Benchmark", _session);
+
+        if (!ConsolePrompts.EnsureWeightsOrContinue(_session, config, out bool loadedNewWeights))
+            return MenuPageResponse.PreviousPage();
+
+        if (loadedNewWeights)
+        {
+            AnsiConsole.Clear();
+            ConsoleTheme.RenderPageHeader("Model Benchmark", _session);
+        }
+
+        (DirectoryInfo? normalDir, DirectoryInfo? relaxDir, bool cancelled) = ResolveBenchmarkDirectories(config);
+        if (cancelled || (normalDir is null && relaxDir is null))
+            return MenuPageResponse.PreviousPage();
+
+        while (true)
+        {
+            AnsiConsole.Clear();
+            ConsoleTheme.RenderPageHeader("Model Benchmark", _session);
+
+            AntiCheatBenchmarkResult? result = null;
+            Stopwatch stopwatch = new();
+
+            await AnsiConsole.Progress()
+                .AutoClear(true)
+                .Columns(
+                    new SpinnerColumn(),
+                    new TaskDescriptionColumn(),
+                    new ProgressBarColumn(),
+                    new PercentageColumn(),
+                    new ElapsedTimeColumn(),
+                    new RemainingTimeColumn())
+                .StartAsync(async progressContext =>
+                {
+                    ProgressTask progress = progressContext.AddTask("[cyan1]Scanning benchmark directories...[/]");
+                    ProgressReporter progressReporter = new(
+                        value => progress.Increment(value),
+                        value => progress.Value(value),
+                        value => progress.MaxValue(Math.Max(1, value)),
+                        title => progress.Description($"[cyan1]{Markup.Escape(title)}[/]"));
+
+                    AntiCheatBenchmarkSettings settings = CreateSettings(normalDir, relaxDir, threshold);
+
+                    stopwatch.Start();
+                    result = await Task.Run(() => _benchmarkRunner.Run(settings, progressReporter), cancellationToken);
+                    stopwatch.Stop();
+
+                    progress.Value = progress.MaxValue;
+                });
+
+            if (result is null)
+                return MenuPageResponse.PreviousPage();
+
+            // Allow instant threshold exploration, re-run, or switching directories
+            bool shouldRerun = false;
+            while (true)
+            {
+                AnsiConsole.Clear();
+                ConsoleTheme.RenderPageHeader("Model Benchmark", _session);
+                BenchmarkRenderer.RenderReport(result, stopwatch.Elapsed, threshold);
+                AnsiConsole.WriteLine();
+
+                string action = AnsiConsole.Prompt(
+                    new SelectionPrompt<string>()
+                        .Title("[cyan1]Action:[/]")
+                        .AddChoices(
+                            "Evaluate at a different threshold",
+                            "Change benchmark directories",
+                            "Re-run benchmark",
+                            "Back to Main Menu"));
+
+                if (action == "Evaluate at a different threshold")
+                {
+                    float newThr = AnsiConsole.Prompt(
+                        new TextPrompt<float>("[cyan1]Classification threshold (0.01 – 0.99):[/]")
+                            .DefaultValue(threshold)
+                            .Validate(v => v is >= 0.01f and <= 0.99f
+                                ? ValidationResult.Success()
+                                : ValidationResult.Error("[indianred1]Enter a value between 0.01 and 0.99.[/]")));
+
+                    threshold = newThr;
+                    continue;
+                }
+
+                if (action == "Change benchmark directories")
+                {
+                    (DirectoryInfo? newNormal, DirectoryInfo? newRelax, bool changeCancelled) = PromptBothBenchmarkDirectories(config);
+                    if (!changeCancelled && (newNormal is not null || newRelax is not null))
+                    {
+                        normalDir = newNormal;
+                        relaxDir = newRelax;
+                        shouldRerun = true;
+                        break;
+                    }
+
+                    continue;
+                }
+
+                if (action == "Re-run benchmark")
+                {
+                    shouldRerun = true;
+                    break;
+                }
+
+                return MenuPageResponse.PreviousPage();
+            }
+
+            if (!shouldRerun)
+                return MenuPageResponse.PreviousPage();
+        }
+    }
+
+    static (DirectoryInfo? NormalDir, DirectoryInfo? RelaxDir, bool Cancelled) ResolveBenchmarkDirectories(CLIConfig config)
+    {
+        bool normalValid = ConsolePrompts.IsValidReplayDirectory(config.ModelBenchmarkNormalDatasetDirectory, requireReplayFiles: true);
+        bool relaxValid = ConsolePrompts.IsValidReplayDirectory(config.ModelBenchmarkRelaxDatasetDirectory, requireReplayFiles: true);
+
+        if (normalValid && relaxValid)
+        {
+            return (
+                new DirectoryInfo(config.ModelBenchmarkNormalDatasetDirectory),
+                new DirectoryInfo(config.ModelBenchmarkRelaxDatasetDirectory),
+                false);
+        }
+
+        string normalStatus = DescribeDirectoryStatus(config.ModelBenchmarkNormalDatasetDirectory);
+        string relaxStatus = DescribeDirectoryStatus(config.ModelBenchmarkRelaxDatasetDirectory);
+
+        string headerText = !normalValid && !relaxValid
+            ? "[indianred1 bold] Missing Benchmark Directories [/]"
+            : "[gold1 bold] Incomplete Benchmark Directories [/]";
+
+        Color borderColor = !normalValid && !relaxValid ? Color.IndianRed1 : Color.Gold1;
+
+        Panel panel = new Panel(new Markup(
+            $"[grey]Normal:[/] {Markup.Escape(ConsolePrompts.FormatSafeFullPath(config.ModelBenchmarkNormalDatasetDirectory))}  {normalStatus}\n" +
+            $"[grey]Relax: [/] {Markup.Escape(ConsolePrompts.FormatSafeFullPath(config.ModelBenchmarkRelaxDatasetDirectory))}  {relaxStatus}\n\n" +
+            $"[grey]Supply valid folder(s) containing .osr or .txt replays below without leaving this screen.[/]"))
+            .Header(headerText)
+            .Border(BoxBorder.Rounded)
+            .BorderStyle(new Style(borderColor));
+
+        AnsiConsole.Write(panel);
+        AnsiConsole.WriteLine();
+
+        while (true)
+        {
+            List<string> choices = [];
+            if (!normalValid && !relaxValid)
+            {
+                choices.Add("Enter Normal & Relax benchmark folders");
+            }
+            else if (!normalValid)
+            {
+                choices.Add("Provide missing Normal folder");
+                choices.Add("Continue with Relax folder only");
+                choices.Add("Change both benchmark folders");
+            }
+            else
+            {
+                choices.Add("Provide missing Relax folder");
+                choices.Add("Continue with Normal folder only");
+                choices.Add("Change both benchmark folders");
+            }
+
+            choices.Add("Cancel & return");
+
+            string choice = AnsiConsole.Prompt(
+                new SelectionPrompt<string>()
+                    .Title("[cyan1]How would you like to proceed?[/]")
+                    .AddChoices(choices));
+
+            if (choice == "Cancel & return")
+                return (null, null, true);
+
+            if (choice == "Continue with Relax folder only")
+                return (null, new DirectoryInfo(config.ModelBenchmarkRelaxDatasetDirectory), false);
+
+            if (choice == "Continue with Normal folder only")
+                return (new DirectoryInfo(config.ModelBenchmarkNormalDatasetDirectory), null, false);
+
+            if (choice == "Provide missing Normal folder")
+            {
+                string? path = ConsolePrompts.PromptReplayDirectoryPath(
+                    "Benchmark Normal (.osr / .txt) folder path",
+                    requireReplayFiles: true,
+                    allowEmptyToCancel: true);
+
+                if (path is null)
+                {
+                    AnsiConsole.WriteLine();
+                    continue;
+                }
+
+                DirectoryInfo pickedNormal = new(path);
+                ConsolePrompts.OfferSaveConfig(
+                    config,
+                    "Normal benchmark folder",
+                    cfg => cfg.ModelBenchmarkNormalDatasetDirectory = pickedNormal.FullName,
+                    defaultValue: true);
+
+                return (pickedNormal, new DirectoryInfo(config.ModelBenchmarkRelaxDatasetDirectory), false);
+            }
+
+            if (choice == "Provide missing Relax folder")
+            {
+                string? path = ConsolePrompts.PromptReplayDirectoryPath(
+                    "Benchmark Relax / Cheat (.osr / .txt) folder path",
+                    requireReplayFiles: true,
+                    allowEmptyToCancel: true);
+
+                if (path is null)
+                {
+                    AnsiConsole.WriteLine();
+                    continue;
+                }
+
+                DirectoryInfo pickedRelax = new(path);
+                ConsolePrompts.OfferSaveConfig(
+                    config,
+                    "Relax benchmark folder",
+                    cfg => cfg.ModelBenchmarkRelaxDatasetDirectory = pickedRelax.FullName,
+                    defaultValue: true);
+
+                return (new DirectoryInfo(config.ModelBenchmarkNormalDatasetDirectory), pickedRelax, false);
+            }
+
+            (DirectoryInfo? newNormal, DirectoryInfo? newRelax, bool cancelled) = PromptBothBenchmarkDirectories(config);
+            if (!cancelled && (newNormal is not null || newRelax is not null))
+                return (newNormal, newRelax, false);
+
+            AnsiConsole.WriteLine();
+        }
+    }
+
+    static (DirectoryInfo? NormalDir, DirectoryInfo? RelaxDir, bool Cancelled) PromptBothBenchmarkDirectories(CLIConfig config)
+    {
+        AnsiConsole.MarkupLine("[grey]Provide folders containing .osr or .txt replays. Leave one blank to skip that split, or leave both blank to cancel.[/]");
+
+        string? normalPath = ConsolePrompts.PromptReplayDirectoryPath(
+            "Benchmark Normal (.osr / .txt) folder path",
+            requireReplayFiles: true,
+            allowEmptyToCancel: true);
+
+        string? relaxPath = ConsolePrompts.PromptReplayDirectoryPath(
+            "Benchmark Relax / Cheat (.osr / .txt) folder path",
+            requireReplayFiles: true,
+            allowEmptyToCancel: true);
+
+        if (normalPath is null && relaxPath is null)
+            return (null, null, true);
+
+        DirectoryInfo? normalDir = normalPath is not null ? new DirectoryInfo(normalPath) : null;
+        DirectoryInfo? relaxDir = relaxPath is not null ? new DirectoryInfo(relaxPath) : null;
+
+        ConsolePrompts.OfferSaveConfig(
+            config,
+            "benchmark directory path(s)",
+            cfg =>
+            {
+                if (normalDir is not null)
+                    cfg.ModelBenchmarkNormalDatasetDirectory = normalDir.FullName;
+                if (relaxDir is not null)
+                    cfg.ModelBenchmarkRelaxDatasetDirectory = relaxDir.FullName;
+            },
+            defaultValue: true);
+
+        return (normalDir, relaxDir, false);
+    }
+
+    static string DescribeDirectoryStatus(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return "[grey](Not set)[/]";
+
+        if (!ConsolePrompts.TryValidatePathSyntax(path, out _))
+            return "[indianred1](Invalid path)[/]";
+
+        if (!Directory.Exists(path))
+            return "[indianred1](Missing)[/]";
+
+        int count = ConsolePrompts.CountReplayFiles(path);
+        return count > 0
+            ? $"[springgreen2]({count:N0} replay files)[/]"
+            : "[gold1](No .osr / .txt files found)[/]";
+    }
+
+    static AntiCheatBenchmarkSettings CreateSettings(
+        DirectoryInfo? normalDir,
+        DirectoryInfo? relaxDir,
+        float threshold)
+    {
+        List<AntiCheatBenchmarkDirectorySetting> dirs = [];
+
+        if (normalDir is not null && normalDir.Exists)
+        {
+            dirs.Add(new AntiCheatBenchmarkDirectorySetting
+            {
+                Label = "Normal",
+                Directory = normalDir,
+                ResultProcessor = m => BuildReplayResult(null, m, 0, isCheat: false, threshold),
+                DetailedResultProcessor = (file, m, ms) => BuildReplayResult(file, m, ms, isCheat: false, threshold)
+            });
+        }
+
+        if (relaxDir is not null && relaxDir.Exists)
+        {
+            dirs.Add(new AntiCheatBenchmarkDirectorySetting
+            {
+                Label = "Relax / Cheat",
+                Directory = relaxDir,
+                ResultProcessor = m => BuildReplayResult(null, m, 0, isCheat: true, threshold),
+                DetailedResultProcessor = (file, m, ms) => BuildReplayResult(file, m, ms, isCheat: true, threshold)
+            });
+        }
 
         return new AntiCheatBenchmarkSettings
         {
-            DirectorySettings = [
-                new AntiCheatBenchmarkDirectorySetting
-                {
-                    Directory = new DirectoryInfo(config.ModelBenchmarkNormalDatasetDirectory),
-                    ResultProcessor = m => ProcessBenchmark(m, false)
-                },
-                new AntiCheatBenchmarkDirectorySetting
-                {
-                    Directory = new DirectoryInfo(config.ModelBenchmarkRelaxDatasetDirectory),
-                    ResultProcessor = m => ProcessBenchmark(m, true)
-                }
-            ]
+            DirectorySettings = dirs.ToArray()
         };
     }
 
-    AntiCheatBenchmarkReplayResult ProcessBenchmark(AntiCheatModelResult modelResult, bool isRelax)
+    static AntiCheatBenchmarkReplayResult BuildReplayResult(
+        FileInfo? file,
+        AntiCheatModelResult modelResult,
+        double inferenceTimeMs,
+        bool isCheat,
+        float threshold)
     {
-        // count all correct segments to get average of correct/incorrect 
-        float accuracy = modelResult.Segments.Where(segment => isRelax ? segment >= .5f : segment < .5f)
-                                             .Count();
-
-        accuracy /= modelResult.Segments.Length;
+        bool predictedCheat = modelResult.ReplayProbability >= threshold;
+        bool isCorrect = predictedCheat == isCheat;
+        float maxWinProb = modelResult.Segments.Length > 0 ? modelResult.Segments.Max() : 0f;
 
         return new AntiCheatBenchmarkReplayResult
         {
-            Accuracy = accuracy
+            Accuracy = isCorrect ? 1f : 0f,
+            FileName = file?.Name ?? string.Empty,
+            FilePath = file?.FullName ?? string.Empty,
+            Probability = modelResult.ReplayProbability,
+            Logit = modelResult.ReplayLogit,
+            ExpectedCheat = isCheat,
+            PredictedCheat = predictedCheat,
+            WindowCount = modelResult.Segments.Length,
+            MaxWindowProbability = maxWinProb,
+            InferenceTimeMs = inferenceTimeMs
         };
     }
 }

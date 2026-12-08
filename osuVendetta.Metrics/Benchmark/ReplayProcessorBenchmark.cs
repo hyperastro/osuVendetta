@@ -1,22 +1,16 @@
 ﻿using BenchmarkDotNet.Attributes;
-using osuVendetta;
 using osuVendetta.CLI;
-using osuVendetta.Core.AntiCheat;
 using osuVendetta.Core.Configuration;
 using osuVendetta.Core.Replays;
 using osuVendetta.Core.Replays.Data;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+using osuVendetta.VendettaNet;
 
 namespace osuVendetta.Metrics.Benchmark;
 
 public class ReplayProcessorBenchmark
 {
 #nullable disable // See Setup()
-    AntiCheatModel128x3.AntiCheatModel128x3 _antiCheatModel;
+    VendettaNetModel _antiCheatModel;
     ReplayProcessor _replayProcessor;
     FileStream _replayStream;
     CLIConfig _config;
@@ -25,7 +19,7 @@ public class ReplayProcessorBenchmark
     [GlobalSetup]
     public void Setup()
     {
-        _antiCheatModel = new AntiCheatModel128x3.AntiCheatModel128x3();
+        _antiCheatModel = new VendettaNetModel();
         _replayProcessor = new ReplayProcessor(_antiCheatModel);
         _config = BaseConfig.Load<CLIConfig>();
     }

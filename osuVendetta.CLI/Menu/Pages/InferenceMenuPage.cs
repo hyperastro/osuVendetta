@@ -1,146 +1,259 @@
-﻿using Microsoft.Extensions.DependencyInjection;
-using OsuParsers.Decoders;
-using OsuParsers.Replays;
-using osuVendetta.Core.Anticheat.Data;
-using osuVendetta.Core.AntiCheat;
+﻿using osuVendetta.CLI.Services;
+using osuVendetta.CLI.UI;
+using osuVendetta.CLI.UI.Renderers;
+using osuVendetta.Core.Configuration;
 using osuVendetta.Core.Replays;
-using osuVendetta.Core.Replays.Data;
 using Spectre.Console;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 
 namespace osuVendetta.CLI.Menu.Pages;
 
-public class InferenceMenuPage : MenuPage
+public sealed class InferenceMenuPage : MenuPage
 {
-    class InferenceReplayResult
+    readonly IModelSession _session;
+    readonly IInferenceService _inferenceService;
+
+    public override string Title => "Inference";
+
+    public InferenceMenuPage(IModelSession session, IInferenceService inferenceService)
     {
-        public required string ReplayName { get; set; }
-        public required AntiCheatModelResult InferenceResult { get; set; }
+        _session = session;
+        _inferenceService = inferenceService;
     }
 
-    readonly IAntiCheatModel _antiCheatModel;
-    readonly IReplayProcessor _replayProcessor;
-
-    public InferenceMenuPage(IAntiCheatModel antiCheatModel, IReplayProcessor replayProcessor)
+    public override async Task<MenuPageResponse> DisplayAsync(CancellationToken cancellationToken = default)
     {
-        _antiCheatModel = antiCheatModel;
-        _replayProcessor = replayProcessor;
-    }
+        CLIConfig config = BaseConfig.Load<CLIConfig>();
+        float cheatThreshold = Math.Clamp(config.ClassificationThreshold, 0.01f, 0.99f);
+        float suspiciousThreshold = Math.Clamp(config.SuspiciousThreshold, 0.01f, cheatThreshold);
 
-    public override async Task<MenuPageResponse> DisplayAsync()
-    {
-        List<FileInfo> replaysToProcess = PromptForReplays();
-        List<InferenceReplayResult> processedReplays = ProcessReplays(replaysToProcess);
+        ConsoleTheme.RenderPageHeader("Replay Inference", _session);
 
-        AnsiConsole.WriteLine("Preparing result...");
+        if (!ConsolePrompts.EnsureWeightsOrContinue(_session, config, out bool loadedNewWeights))
+            return MenuPageResponse.PreviousPage();
 
-        Table table = new Table()
-            .Title("Replay Results")
-            .AddColumns("Filename", "Segment Accuracy");
-
-        for (int i = 0; i < processedReplays.Count; i++)
+        if (loadedNewWeights)
         {
-            InferenceReplayResult result = processedReplays[i];
-
-            table.AddRow(result.ReplayName.Replace("[", "[[")
-                                          .Replace("]", "]]"));
-
-            float total = 0;
-            for (int j = 0; j < result.InferenceResult.Segments.Length; j++)
-            {
-                total += result.InferenceResult.Segments[j];
-
-                table.AddRow(string.Empty,
-                             $"{(result.InferenceResult.Segments[j] * 100):N2} %");
-            }
-
-            table.AddRow(string.Empty,
-                         $"Average: {(total / result.InferenceResult.Segments.Length * 100):N2} %");
+            AnsiConsole.Clear();
+            ConsoleTheme.RenderPageHeader("Replay Inference", _session);
         }
 
-        AnsiConsole.Clear();
-
-        AnsiConsole.Write(table);
-        AnsiConsole.WriteLine("Press \"Enter\" to return");
-
-        Console.ReadLine();
-
-        return MenuPageResponse.PreviousPage();
-    }
-
-    List<InferenceReplayResult> ProcessReplays(List<FileInfo> replays)
-    {
-        List<InferenceReplayResult> results = new List<InferenceReplayResult>();
-
-        Parallel.ForEach(replays, (replayFile, ctx) =>
-        {
-            // TODO: replaydecoder closes the file after reading once? need to check
-            FileStream replayStream = File.OpenRead(replayFile.FullName);
-            try
+        string? inputPath = ConsolePrompts.PromptPath(
+            "Replay file (.osr / .txt) or folder path",
+            allowFileOrDirectory: true,
+            allowEmptyToCancel: true,
+            customValidator: path =>
             {
-                ReplayValidationResult validation = _replayProcessor.IsValidReplay(replayStream);
-
-                if (!validation.IsValid)
-                    return;
-            }
-            finally
-            {
-                replayStream.Dispose();
-            }
-
-            try
-            {
-                replayStream = File.OpenRead(replayFile.FullName);
-                ReplayTokens tokens = _replayProcessor.CreateTokensParallel(replayStream);
-                AntiCheatModelResult result = _antiCheatModel.RunInference(tokens);
-
-                results.Add(new InferenceReplayResult
+                if (File.Exists(path))
                 {
-                    InferenceResult = result,
-                    ReplayName = replayFile.Name
-                });
-            }
-            finally
-            {
-                replayStream.Dispose();
-            }
-        });
+                    return ReplayProcessor.IsSupportedReplayFile(path)
+                        ? ValidationResult.Success()
+                        : ValidationResult.Error($"[indianred1]Expected an .osr or .txt replay file:[/] {Markup.Escape(Path.GetFileName(path))}");
+                }
 
-        return results;
-    }
+                if (Directory.Exists(path) && !ConsolePrompts.ContainsReplayFiles(path))
+                    return ValidationResult.Error($"[indianred1]No .osr or .txt replay files found in:[/] {Markup.Escape(path)}");
 
-    List<FileInfo> PromptForReplays()
-    {
-        List<FileInfo> files = new List<FileInfo>();
+                return ValidationResult.Success();
+            });
 
-        while (files.Count == 0)
+        if (string.IsNullOrWhiteSpace(inputPath))
+            return MenuPageResponse.PreviousPage();
+
+        List<FileInfo> files = DiscoverReplays(inputPath);
+        if (files.Count == 0)
         {
-            string path = new TextPrompt<string>("File path:")
-                .PromptFor(
-                    s => !string.IsNullOrEmpty(s),
-                    "Select the folder or file you want to run inference on");
-
-            path = path.Trim('"');
-
-            if (Directory.Exists(path))
-            {
-                DirectoryInfo dir = new DirectoryInfo(path);
-                files.AddRange(dir.EnumerateFiles("*.osr"));
-            }
-            else if (File.Exists(path))
-            {
-                FileInfo file = new FileInfo(path);
-
-                if (file.Extension.Equals(".osr", StringComparison.CurrentCultureIgnoreCase))
-                    files.Add(new FileInfo(path));
-            }
+            AnsiConsole.MarkupLine($"[gold1]No .osr or .txt replay files found at:[/] {Markup.Escape(inputPath)}");
+            ConsoleTheme.WaitForReturn();
+            return MenuPageResponse.Retry();
         }
 
-        return files;
+        InferenceBatchResult batchResult = null!;
+
+        AnsiConsole.WriteLine();
+        await AnsiConsole.Progress()
+            .AutoClear(true)
+            .Columns(
+                new SpinnerColumn(),
+                new TaskDescriptionColumn(),
+                new ProgressBarColumn(),
+                new PercentageColumn(),
+                new ElapsedTimeColumn(),
+                new RemainingTimeColumn())
+            .StartAsync(async ctx =>
+            {
+                ProgressTask task = ctx.AddTask(
+                    $"[cyan1]Analyzing {files.Count} replay(s)...[/]",
+                    maxValue: Math.Max(1, files.Count));
+
+                batchResult = await Task.Run(
+                    () => _inferenceService.RunBatch(
+                        files,
+                        onProgress: (done, total, fileName) =>
+                        {
+                            task.Value = done;
+                            if (done == total || total <= 10 || done % 4 == 0)
+                                task.Description = $"[cyan1]Analyzing[/] [grey]({done}/{total})[/] {Markup.Escape(ConsoleTheme.Truncate(fileName, 32))}";
+                        },
+                        cancellationToken: cancellationToken),
+                    cancellationToken);
+
+                task.Value = task.MaxValue;
+            });
+
+        if (batchResult.Entries.Count == 1 && batchResult.Failures.Count == 0)
+            return ShowSingleReplayLoop(batchResult.Entries[0], cheatThreshold, suspiciousThreshold);
+
+        return ShowBatchLoop(batchResult, cheatThreshold, suspiciousThreshold);
     }
 
+    MenuPageResponse ShowSingleReplayLoop(
+        ReplayInferenceEntry entry,
+        float cheatThreshold,
+        float suspiciousThreshold)
+    {
+        bool showAllWindows = false;
+
+        while (true)
+        {
+            AnsiConsole.Clear();
+            ConsoleTheme.RenderPageHeader("Replay Inference", _session);
+            InferenceRenderer.RenderSingleReplayReport(entry, cheatThreshold, suspiciousThreshold, showAllWindows);
+            AnsiConsole.WriteLine();
+
+            List<string> actions = [];
+            if (entry.ModelResult.Segments.Length > 12)
+                actions.Add(showAllWindows ? "Show top 12 windows" : $"Show all {entry.ModelResult.Segments.Length} windows");
+
+            actions.Add("Analyze another replay / folder");
+            actions.Add("Back to Main Menu");
+
+            string selected = AnsiConsole.Prompt(
+                new SelectionPrompt<string>()
+                    .Title("[cyan1]Action:[/]")
+                    .AddChoices(actions));
+
+            if (selected.StartsWith("Show ", StringComparison.Ordinal))
+            {
+                showAllWindows = !showAllWindows;
+                continue;
+            }
+
+            return selected == "Analyze another replay / folder"
+                ? MenuPageResponse.Retry()
+                : MenuPageResponse.PreviousPage();
+        }
+    }
+
+    MenuPageResponse ShowBatchLoop(
+        InferenceBatchResult batchResult,
+        float cheatThreshold,
+        float suspiciousThreshold)
+    {
+        while (true)
+        {
+            AnsiConsole.Clear();
+            ConsoleTheme.RenderPageHeader("Replay Inference", _session);
+            InferenceRenderer.RenderBatchSummary(batchResult, cheatThreshold, suspiciousThreshold);
+            AnsiConsole.WriteLine();
+
+            List<string> actions = [];
+            if (batchResult.Entries.Count > 0)
+                actions.Add("Inspect a replay in detail");
+
+            actions.Add("Analyze another replay / folder");
+            actions.Add("Back to Main Menu");
+
+            string selected = AnsiConsole.Prompt(
+                new SelectionPrompt<string>()
+                    .Title("[cyan1]Action:[/]")
+                    .AddChoices(actions));
+
+            if (selected == "Inspect a replay in detail")
+            {
+                InspectReplayFromBatch(batchResult.Entries, cheatThreshold, suspiciousThreshold);
+                continue;
+            }
+
+            return selected == "Analyze another replay / folder"
+                ? MenuPageResponse.Retry()
+                : MenuPageResponse.PreviousPage();
+        }
+    }
+
+    void InspectReplayFromBatch(
+        IReadOnlyList<ReplayInferenceEntry> entries,
+        float cheatThreshold,
+        float suspiciousThreshold)
+    {
+        const string backChoice = "← Back to batch summary";
+
+        Dictionary<string, ReplayInferenceEntry> lookup = new();
+        List<string> choices = [backChoice];
+
+        for (int i = 0; i < entries.Count; i++)
+        {
+            ReplayInferenceEntry e = entries[i];
+            string label = $"{i + 1,3}. {e.ModelResult.ReplayProbability * 100f,6:F2}%  |  {Markup.Escape(ConsoleTheme.Truncate(e.FileName, 56))}";
+            lookup[label] = e;
+            choices.Add(label);
+        }
+
+        string picked = AnsiConsole.Prompt(
+            new SelectionPrompt<string>()
+                .Title("[cyan1]Select replay to inspect:[/]")
+                .PageSize(18)
+                .AddChoices(choices));
+
+        if (picked == backChoice || !lookup.TryGetValue(picked, out ReplayInferenceEntry? entry))
+            return;
+
+        bool showAllWindows = false;
+        while (true)
+        {
+            AnsiConsole.Clear();
+            ConsoleTheme.RenderPageHeader("Replay Inspection", _session);
+            InferenceRenderer.RenderSingleReplayReport(entry, cheatThreshold, suspiciousThreshold, showAllWindows);
+            AnsiConsole.WriteLine();
+
+            List<string> subActions = [];
+            if (entry.ModelResult.Segments.Length > 12)
+                subActions.Add(showAllWindows ? "Show top 12 windows" : $"Show all {entry.ModelResult.Segments.Length} windows");
+
+            subActions.Add("Back to batch summary");
+
+            string action = AnsiConsole.Prompt(
+                new SelectionPrompt<string>()
+                    .Title("[cyan1]Action:[/]")
+                    .AddChoices(subActions));
+
+            if (action.StartsWith("Show ", StringComparison.Ordinal))
+            {
+                showAllWindows = !showAllWindows;
+                continue;
+            }
+
+            break;
+        }
+    }
+
+    static List<FileInfo> DiscoverReplays(string path)
+    {
+        if (File.Exists(path))
+        {
+            FileInfo file = new(path);
+            return ReplayProcessor.IsSupportedReplayFile(file)
+                ? [file]
+                : [];
+        }
+
+        if (Directory.Exists(path))
+        {
+            DirectoryInfo dir = new(path);
+            return ReplayProcessor.EnumerateReplayFiles(dir)
+                .OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        return [];
+    }
 }

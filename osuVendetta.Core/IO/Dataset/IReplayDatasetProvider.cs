@@ -1,15 +1,11 @@
-﻿using System;
-using System.Collections;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+﻿using System.Collections;
 
 namespace osuVendetta.Core.IO.Dataset;
 
-public interface IReplayDatasetProvider : IEnumerable
+public interface IReplayDatasetProvider : IEnumerable<ReplayDatasetEntry>
 {
     int TotalReplays { get; }
-    public DatasetScalerValues DatasetScalerValues { get; }
+
+    ReplayDatasetEntry GetReplay(int index);
+    DatasetEntryMetadata GetReplayMetadata(int index);
 }

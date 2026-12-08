@@ -1,12 +1,41 @@
-﻿using osuVendetta.Core.Training;
-
-namespace osuVendetta.Core.Training;
+﻿namespace osuVendetta.Core.Training;
 
 public enum TrainingState
 {
     Training,
     Testing
 }
+
+public sealed record class TrainingRunMetadata(
+    string ModelName,
+    string DeviceName,
+    int TotalEpochs,
+    int BatchSize,
+    int MaxWindowsPerReplay,
+    int TrainReplays,
+    int TrainNormalReplays,
+    int TrainCheatReplays,
+    int ValidationReplays,
+    int ValidationNormalReplays,
+    int ValidationCheatReplays,
+    double InitialLearningRate,
+    int EarlyStoppingPatience = 0,
+    bool IsAutoEpochs = false);
+
+public sealed record class TrainingStepUpdate(
+    int Epoch,
+    int TotalEpochs,
+    TrainingState Phase,
+    int CurrentItem,
+    int TotalItems,
+    int CurrentStep,
+    int TotalSteps,
+    float LastLoss,
+    float RunningLoss,
+    double LearningRate,
+    double StepsPerSecond,
+    double ReplaysPerSecond,
+    TimeSpan PhaseElapsed);
 
 public interface ITrainingTracker
 {
@@ -16,7 +45,7 @@ public interface ITrainingTracker
     int MaxProgress { get; }
     IReadOnlyList<EpochStats> PreviousEpochs { get; }
 
-    public TrainingState TrainingState { get; }
+    TrainingState TrainingState { get; }
 
     EpochStats this[int epochIndex] { get; }
 
@@ -29,4 +58,8 @@ public interface ITrainingTracker
     void SetProgress(int current);
     void SetProgress(int current, int max);
     void SubmitEpoch(EpochStats stats);
+
+    void SetRunMetadata(TrainingRunMetadata metadata) { }
+    void ReportStep(TrainingStepUpdate update) { }
+    void MarkStoppedEarly(string reason) { }
 }

@@ -1,15 +1,21 @@
 ﻿namespace osuVendetta.Core.Training;
 
-/// <summary>
-/// 
-/// </summary>
-/// <param name="F1Score">F1 score</param>
-/// <param name="AverageProbability">Average probability</param>
 public record class EpochStats(
-        int Epoch,
-        float F1Score,
-        int TruePositives,
-        int TrueNegatives,
-        int FalsePositives,
-        int FalseNegatives,
-        float AverageProbability);
+    int Epoch,
+    float TrainLoss,
+    float ValLoss,
+    float F1Score,
+    float RocAuc,
+    float PrAuc,
+    float RecallAt1PercentFpr,
+    int TruePositives,
+    int TrueNegatives,
+    int FalsePositives,
+    int FalseNegatives,
+    float AverageProbability,
+    double LearningRate = 0,
+    TimeSpan Duration = default,
+    float AverageNormalProbability = 0f,
+    float AverageCheatProbability = 0f,
+    bool IsBest = false,
+    int EpochsWithoutImprovement = 0);

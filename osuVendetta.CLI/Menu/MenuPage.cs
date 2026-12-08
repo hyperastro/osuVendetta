@@ -1,10 +1,8 @@
-﻿using Microsoft.Extensions.DependencyInjection;
-
-namespace osuVendetta.CLI.Menu;
+﻿namespace osuVendetta.CLI.Menu;
 
 public abstract class MenuPage
 {
-    public string? Title { get; set; }
+    public virtual string Title => GetType().Name;
 
-    public abstract Task<MenuPageResponse> DisplayAsync();
+    public abstract Task<MenuPageResponse> DisplayAsync(CancellationToken cancellationToken = default);
 }

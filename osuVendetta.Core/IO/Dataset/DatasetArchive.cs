@@ -1,108 +1,176 @@
-﻿using OsuParsers.Replays;
-using osuVendetta.Core.Anticheat.Data;
-using osuVendetta.Core.AntiCheat;
+﻿using OsuParsers.Enums;
 using osuVendetta.Core.Replays;
 using osuVendetta.Core.Replays.Data;
-using System;
-using System.Collections.Generic;
 using System.IO.MemoryMappedFiles;
-using System.Linq;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
-using System.Threading.Tasks;
 
 namespace osuVendetta.Core.IO.Dataset;
 
-public record class DatasetScalerValues(
-    DatasetScaler StandardDeviation,
-    DatasetScaler StandardMean);
+public readonly record struct DatasetEntryMetadata(
+    ReplayDatasetClass Class,
+    Mods Mods,
+    ulong PlayerHash,
+    ulong BeatmapHash,
+    int FrameCount);
 
-[StructLayout(LayoutKind.Sequential, Pack = 4)]
-public record struct DatasetScaler(
-    float DeltaTime,
-    float X,
-    float Y,
-    float DeltaX,
-    float DeltaY)
-{
-    public static implicit operator ScalerValues(DatasetScaler scaler)
-    {
-        return new ScalerValues
-        {
-            DeltaTime = scaler.DeltaTime,
-            X = scaler.X,
-            Y = scaler.Y,
-            DeltaX = scaler.DeltaX,
-            DeltaY = scaler.DeltaY
-        };
-    }
+public readonly record struct DatasetCreationSummary(
+    int TotalWritten,
+    int TotalSkipped,
+    Dictionary<ReplayDatasetClass, int> CountsByClass);
 
-    public static implicit operator DatasetScaler(ScalerValues scaler)
-    {
-        return new DatasetScaler(scaler.DeltaTime, scaler.X, scaler.Y, scaler.DeltaX, scaler.DeltaY);
-    }
-}
-
+/// <summary>
+/// Memory-mapped binary archive v2 ("VDT2") storing sanitized <see cref="RawReplayFrame"/> arrays
+/// plus per-replay header metadata (Class, Mods, PlayerHash, BeatmapHash).
+/// Decoupled from feature extraction, window length, and scalers.
+/// </summary>
 public unsafe class DatasetArchive : IDisposable
 {
-    [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    record struct DatasetHeader(
-        int TotalEntries,
-        DatasetScaler StandardDeviation,
-        DatasetScaler StandardMean);
+    const uint ArchiveMagicV2 = 0x32544456; // "VDT2"
+    const int ArchiveVersionV2 = 2;
 
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    record struct DatasetHeaderEntry(
-        int Class,
-        long Start,
-        int Length);
-
-    class DatasetContentAccessor
+    struct DatasetHeaderV2
     {
-        public required DatasetStepAccessor* Content { get; init; }
-        public required long Length { get; init; }
-        public required ReplayDatasetClass Class { get; init; }
+        public uint Magic;
+        public int Version;
+        public int TotalEntries;
+        public int Reserved;
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    record struct DatasetStepAccessor(
-        float DeltaTime,
-        float X,
-        float Y,
-        float DeltaX,
-        float DeltaY);
+    struct DatasetHeaderEntryV2
+    {
+        public int Class;
+        public uint Mods;
+        public ulong PlayerHash;
+        public ulong BeatmapHash;
+        public long Start;
+        public int FrameCount;
+    }
 
     public bool IsDisposed { get; private set; }
     public int Count => _header->TotalEntries;
+    public FileInfo File { get; init; }
 
     readonly MemoryMappedFile _mmf;
     readonly MemoryMappedViewAccessor _accessor;
     readonly byte* _fileStart;
+    readonly DatasetHeaderV2* _header;
+    readonly DatasetHeaderEntryV2* _headerEntries;
 
-    readonly DatasetHeader* _header;
-    readonly DatasetHeaderEntry* _headerEntries;
-    readonly byte* _content;
-
-    public FileInfo File { get; init; }
-    public DatasetScalerValues ScalerValues { get; private set; }
-
-    DatasetArchive(FileInfo file) 
+    DatasetArchive(FileInfo file)
     {
-        _mmf = MemoryMappedFile.CreateFromFile(file.FullName);
-        _accessor = _mmf.CreateViewAccessor();
+        if (!file.Exists)
+            throw new FileNotFoundException($"Dataset archive not found: {file.FullName}", file.FullName);
+
+        if (file.Length < sizeof(DatasetHeaderV2))
+            throw new InvalidDataException(
+                $"Archive '{file.Name}' is empty or too small to be a valid DatasetArchive v2 (VDT2) file.");
+
+        _mmf = MemoryMappedFile.CreateFromFile(file.FullName, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
+        _accessor = _mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
         _accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref _fileStart);
 
-        byte* pos = _fileStart;
+        _header = (DatasetHeaderV2*)_fileStart;
 
-        _header = (DatasetHeader*)pos;
-        pos += sizeof(DatasetHeader);
+        if (_header->Magic != ArchiveMagicV2 || _header->Version != ArchiveVersionV2)
+        {
+            Dispose();
+            throw new InvalidDataException(
+                $"Archive '{file.Name}' is not a DatasetArchive v2 (VDT2) file. " +
+                "Please rebuild the dataset archive from your .osr / .txt replay folders using the CLI 'Create Dataset' menu.");
+        }
 
-        _headerEntries = (DatasetHeaderEntry*)pos;
-        _content = (byte*)(_headerEntries + _header->TotalEntries);
+        long minRequiredBytes = sizeof(DatasetHeaderV2) + (long)_header->TotalEntries * sizeof(DatasetHeaderEntryV2);
+        if (_header->TotalEntries < 0 || file.Length < minRequiredBytes)
+        {
+            Dispose();
+            throw new InvalidDataException(
+                $"Archive '{file.Name}' has a corrupted or truncated header table.");
+        }
 
-        ScalerValues = new DatasetScalerValues(_header->StandardDeviation, _header->StandardMean);
+        _headerEntries = (DatasetHeaderEntryV2*)(_fileStart + sizeof(DatasetHeaderV2));
         File = file;
+    }
+
+    /// <summary>
+    /// Validates that a file exists and has a valid, non-empty DatasetArchive v2 (VDT2) header
+    /// without memory-mapping the full file.
+    /// </summary>
+    public static bool TryValidate(string? path, out string? errorMessage, out int entryCount)
+    {
+        entryCount = 0;
+
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            errorMessage = "Dataset archive path is not set.";
+            return false;
+        }
+
+        FileInfo file;
+        try
+        {
+            file = new FileInfo(path);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            errorMessage = $"Invalid path syntax: {ex.Message}";
+            return false;
+        }
+
+        if (!file.Exists)
+        {
+            errorMessage = $"File not found: {file.FullName}";
+            return false;
+        }
+
+        try
+        {
+            if (file.Length < sizeof(DatasetHeaderV2))
+            {
+                errorMessage = $"'{file.Name}' is empty or too small to be a valid DatasetArchive v2 (VDT2) file.";
+                return false;
+            }
+
+            DatasetHeaderV2 header = default;
+            using FileStream stream = new(file.FullName, FileMode.Open, FileAccess.Read, FileShare.Read);
+            Span<byte> headerBytes = new(&header, sizeof(DatasetHeaderV2));
+
+            if (stream.Read(headerBytes) < sizeof(DatasetHeaderV2))
+            {
+                errorMessage = $"Unable to read header from '{file.Name}'.";
+                return false;
+            }
+
+            if (header.Magic != ArchiveMagicV2 || header.Version != ArchiveVersionV2)
+            {
+                errorMessage = $"'{file.Name}' is not a valid DatasetArchive v2 (VDT2) file.";
+                return false;
+            }
+
+            long minRequiredBytes = sizeof(DatasetHeaderV2) + (long)header.TotalEntries * sizeof(DatasetHeaderEntryV2);
+            if (header.TotalEntries < 0 || file.Length < minRequiredBytes)
+            {
+                errorMessage = $"'{file.Name}' appears corrupted or truncated.";
+                return false;
+            }
+
+            if (header.TotalEntries == 0)
+            {
+                errorMessage = $"'{file.Name}' contains 0 replays.";
+                return false;
+            }
+
+            entryCount = header.TotalEntries;
+            errorMessage = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            errorMessage = $"Cannot read '{file.Name}': {ex.Message}";
+            return false;
+        }
     }
 
     public void Dispose()
@@ -122,8 +190,125 @@ public unsafe class DatasetArchive : IDisposable
         get
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
-
             return GetDatasetEntry(index);
+        }
+    }
+
+    public DatasetEntryMetadata GetMetadata(int index)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+        if ((uint)index >= (uint)Count)
+            throw new ArgumentOutOfRangeException(nameof(index));
+
+        DatasetHeaderEntryV2* entry = _headerEntries + index;
+        return new DatasetEntryMetadata(
+            (ReplayDatasetClass)entry->Class,
+            (Mods)entry->Mods,
+            entry->PlayerHash,
+            entry->BeatmapHash,
+            entry->FrameCount);
+    }
+
+    /// <summary>
+    /// Creates a leak-free Train / Validation index split grouped by PlayerHash and stratified
+    /// across Normal vs Cheated classes so the same player never appears in both splits.
+    /// </summary>
+    public (int[] TrainIndices, int[] ValidationIndices) CreateGroupedSplit(
+        float validationFraction = 0.15f,
+        int seed = 42,
+        int maxTotalReplays = 0)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+        validationFraction = Math.Clamp(validationFraction, 0.01f, 0.5f);
+        Random rng = new Random(seed);
+
+        // Group replay indices by player (anonymous PlayerHash == 0 stays per-replay)
+        Dictionary<ulong, List<int>> normalGroups = new();
+        Dictionary<ulong, List<int>> cheatGroups = new();
+        ulong syntheticKey = 1UL << 63;
+
+        for (int i = 0; i < Count; i++)
+        {
+            DatasetEntryMetadata meta = GetMetadata(i);
+            if (meta.FrameCount == 0)
+                continue;
+
+            ulong key = meta.PlayerHash != 0 ? meta.PlayerHash : syntheticKey++;
+            Dictionary<ulong, List<int>> target = meta.Class == ReplayDatasetClass.Normal ? normalGroups : cheatGroups;
+
+            if (!target.TryGetValue(key, out List<int>? list))
+            {
+                list = [];
+                target[key] = list;
+            }
+
+            list.Add(i);
+        }
+
+        List<int> train = new();
+        List<int> val = new();
+
+        int maxPerClass = maxTotalReplays > 0 ? Math.Max(2, maxTotalReplays / 2) : int.MaxValue;
+        PartitionClassGroups(normalGroups, validationFraction, maxPerClass, rng, train, val);
+        PartitionClassGroups(cheatGroups, validationFraction, maxPerClass, rng, train, val);
+
+        return (train.ToArray(), val.ToArray());
+    }
+
+    static void PartitionClassGroups(
+        Dictionary<ulong, List<int>> groups,
+        float validationFraction,
+        int maxClassReplays,
+        Random rng,
+        List<int> trainOut,
+        List<int> valOut)
+    {
+        List<List<int>> groupList = groups.Values.ToList();
+
+        // Fisher-Yates shuffle groups
+        for (int i = groupList.Count - 1; i > 0; i--)
+        {
+            int j = rng.Next(i + 1);
+            (groupList[i], groupList[j]) = (groupList[j], groupList[i]);
+        }
+
+        // Apply optional subset cap (preserving group boundaries)
+        List<List<int>> selectedGroups = new();
+        int totalSelected = 0;
+
+        foreach (List<int> group in groupList)
+        {
+            if (totalSelected >= maxClassReplays)
+                break;
+
+            selectedGroups.Add(group);
+            totalSelected += group.Count;
+        }
+
+        int targetValCount = Math.Max(1, (int)Math.Round(totalSelected * validationFraction));
+        int currentValCount = 0;
+
+        foreach (List<int> group in selectedGroups)
+        {
+            if (currentValCount < targetValCount && selectedGroups.Count > 1)
+            {
+                valOut.AddRange(group);
+                currentValCount += group.Count;
+            }
+            else
+            {
+                trainOut.AddRange(group);
+            }
+        }
+
+        // Edge case: ensure train is never empty if there was only 1 giant group
+        if (trainOut.Count == 0 && valOut.Count > 1)
+        {
+            int moveCount = valOut.Count - Math.Max(1, (int)Math.Round(valOut.Count * validationFraction));
+            trainOut.AddRange(valOut.GetRange(0, moveCount));
+            valOut.RemoveRange(0, moveCount);
         }
     }
 
@@ -132,428 +317,188 @@ public unsafe class DatasetArchive : IDisposable
         ObjectDisposedException.ThrowIf(IsDisposed, this);
 
         StringBuilder sb = new StringBuilder();
-
         for (int i = 0; i < Count; i++)
         {
-            ReplayDatasetEntry entry = this[i];
-            sb.AppendLine($"{i}: {entry.Class}");
+            DatasetEntryMetadata meta = GetMetadata(i);
+            sb.AppendLine($"{i}: {meta.Class} | Frames={meta.FrameCount} | Mods={meta.Mods} | PlayerHash={meta.PlayerHash:X16}");
         }
 
-       System.IO.File.WriteAllText(destTxtFile.FullName, sb.ToString());
+        System.IO.File.WriteAllText(destTxtFile.FullName, sb.ToString());
     }
 
-    public static DatasetArchive Load(FileInfo file)
-    {
-        return new DatasetArchive(file);
-    }
+    public static DatasetArchive Load(FileInfo file) => new(file);
 
     /// <summary>
-    /// Creates a new dataset, scaler values will be temporary set to 1 during this progress
-    /// <para>Afterwards you can load the archive and call <see cref="UpdateScalerValues(ref AntiCheatModelConfig)"/></para>
+    /// Creates a DatasetArchive v2 from raw .osr and .txt replay files in parallel batches.
+    /// Filters corrupted/non-standard replays and skips Relax/Autoplay mods in the Normal class.
     /// </summary>
-    /// <param name="file"></param>
-    /// <param name="datasets"></param>
-    /// <param name="replayProcessor"></param>
-    /// <param name="progress"></param>
-    public static void Create(FileInfo file, Dictionary<ReplayDatasetClass, List<FileInfo>> datasets,
-        IReplayProcessor replayProcessor, IProgress<double>? progress = null, IProgress<double>? progressScalers = null)
+    public static DatasetCreationSummary Create(
+        FileInfo file,
+        Dictionary<ReplayDatasetClass, List<FileInfo>> datasets,
+        IReplayProcessor replayProcessor,
+        IProgress<double>? progress = null)
     {
+        if (file.Directory is not null && !file.Directory.Exists)
+            file.Directory.Create();
+
         if (file.Exists)
             file.Delete();
 
-        DatasetScalerValues oldScalers = new DatasetScalerValues(
-            replayProcessor.AntiCheatModelConfig.StandardDeviation,
-            replayProcessor.AntiCheatModelConfig.StandardMean);
+        List<(ReplayDatasetClass Class, FileInfo File)> workItems = new();
+        foreach (KeyValuePair<ReplayDatasetClass, List<FileInfo>> kv in datasets)
+        {
+            foreach (FileInfo f in kv.Value)
+                workItems.Add((kv.Key, f));
+        }
+
+        int processed = 0;
+        int skipped = 0;
+        Dictionary<ReplayDatasetClass, int> countsByClass = new();
+
+        List<DatasetHeaderEntryV2> writtenHeaders = new(workItems.Count);
+
+        // Write header placeholder + raw frame payloads to a temp content stream, then assemble final file
+        string tempContentPath = $"{file.FullName}.tmp.frames";
+        long currentContentOffset = 0;
 
         try
         {
-            // temporarily reset scaler values
-            replayProcessor.AntiCheatModelConfig.StandardDeviation = new ScalerValues
+            using (FileStream contentStream = System.IO.File.Create(tempContentPath))
             {
-                DeltaTime = 1,
-                X = 1,
-                Y = 1,
-                DeltaX = 1,
-                DeltaY = 1,
-            };
+                // Decode in parallel chunks of 128 files to keep RAM bounded while saturating CPU cores
+                const int decodeBatchSize = 128;
 
-            replayProcessor.AntiCheatModelConfig.StandardMean = new ScalerValues
-            {
-                DeltaTime = 0,
-                X = 0,
-                Y = 0,
-                DeltaX = 0,
-                DeltaY = 0,
-            };
-
-            int totalReplays = datasets.Sum(d => d.Value.Count);
-            long contentOffset = sizeof(DatasetHeader) + sizeof(DatasetHeaderEntry) * totalReplays;
-
-            using (FileStream archiveStream = file.Create())
-            {
-                DatasetHeader header = new DatasetHeader(totalReplays, default, default);
-                archiveStream.Write(new Span<byte>(&header, sizeof(DatasetHeader)));
-
-                // set min file length
-                archiveStream.SetLength(contentOffset + 1);
-
-                long currentHeaderOffset = sizeof(DatasetHeader);
-                long currentContentOffset = contentOffset;
-                int processedReplays = 0;
-
-                foreach (KeyValuePair<ReplayDatasetClass, List<FileInfo>> dataset in datasets)
+                for (int batchStart = 0; batchStart < workItems.Count; batchStart += decodeBatchSize)
                 {
-                    foreach (FileInfo replayFile in dataset.Value)
+                    int batchLen = Math.Min(decodeBatchSize, workItems.Count - batchStart);
+                    (ReplayDatasetClass Class, ReplayTokens? Tokens)[] decoded = new (ReplayDatasetClass, ReplayTokens?)[batchLen];
+
+                    Parallel.For(0, batchLen, offset =>
                     {
-                        using FileStream replayStream = replayFile.OpenRead();
-                        byte[] tokenData;
-
-                        // temporary, just for old dataset
-                        if (replayFile.Extension.Equals(".txt"))
+                        var item = workItems[batchStart + offset];
+                        try
                         {
-                            byte[]? tokens = GetTokenDataFromText(replayStream, replayProcessor.AntiCheatModelConfig);
+                            if (!ReplayProcessor.IsSupportedReplayFile(item.File))
+                            {
+                                decoded[offset] = (item.Class, null);
+                                return;
+                            }
 
-                            if (tokens is null)
-                                continue;
-
-                            tokenData = tokens;
+                            using FileStream fs = item.File.OpenRead();
+                            bool rejectAutoMods = item.Class == ReplayDatasetClass.Normal;
+                            if (replayProcessor.TryCreateTokens(fs, out ReplayTokens? tokens, out _, rejectAutoMods) &&
+                                tokens is not null &&
+                                tokens.RawFrames.Length >= 16)
+                            {
+                                decoded[offset] = (item.Class, tokens);
+                            }
+                            else
+                            {
+                                decoded[offset] = (item.Class, null);
+                            }
                         }
-                        else
+                        catch
                         {
-                            ReplayTokens tokens = replayProcessor.CreateTokensParallel(replayStream);
-                            tokenData = new byte[tokens.Tokens.Length * sizeof(float)];
+                            decoded[offset] = (item.Class, null);
+                        }
+                    });
 
-                            for (int i = 0; i < tokens.Tokens.Length; i++)
-                                _ = BitConverter.TryWriteBytes(
-                                    new Span<byte>(tokenData, i * sizeof(float), sizeof(float)),
-                                    tokens.Tokens[i]);
+                    for (int k = 0; k < batchLen; k++)
+                    {
+                        processed++;
+                        var (cls, tokens) = decoded[k];
+
+                        if (tokens is null || tokens.RawFrames.Length == 0)
+                        {
+                            skipped++;
+                            progress?.Report(processed);
+                            continue;
                         }
 
-                        archiveStream.Seek(currentHeaderOffset, SeekOrigin.Begin);
+                        ReadOnlySpan<byte> frameBytes = MemoryMarshal.AsBytes(tokens.RawFrames.AsSpan());
+                        contentStream.Write(frameBytes);
 
-                        DatasetHeaderEntry headerEntry = new DatasetHeaderEntry((int)dataset.Key, currentContentOffset, tokenData.Length);
-                        archiveStream.Write(new Span<byte>(&headerEntry, sizeof(DatasetHeaderEntry)));
-                        currentHeaderOffset += sizeof(DatasetHeaderEntry);
+                        writtenHeaders.Add(new DatasetHeaderEntryV2
+                        {
+                            Class = (int)cls,
+                            Mods = (uint)tokens.Mods,
+                            PlayerHash = tokens.PlayerHash,
+                            BeatmapHash = tokens.BeatmapHash,
+                            Start = currentContentOffset,
+                            FrameCount = tokens.RawFrames.Length
+                        });
 
-                        archiveStream.Seek(currentContentOffset, SeekOrigin.Begin);
-                        archiveStream.Write(tokenData);
-
-                        currentContentOffset += tokenData.Length;
-
-                        processedReplays++;
-                        progress?.Report(processedReplays);
+                        currentContentOffset += frameBytes.Length;
+                        countsByClass[cls] = countsByClass.GetValueOrDefault(cls) + 1;
+                        progress?.Report(processed);
                     }
                 }
             }
 
-            using DatasetArchive archive = Load(file);
-            archive.UpdateScalerValues(null, progressScalers);
+            // Assemble final VDT2 archive: [HeaderV2][Entries...][RawFrames...]
+            long headerBlockSize = sizeof(DatasetHeaderV2) + (long)sizeof(DatasetHeaderEntryV2) * writtenHeaders.Count;
 
-            System.IO.File.WriteAllText($"{file.FullName}.scalers.txt", string.Format(
-                System.Globalization.CultureInfo.InvariantCulture,
-                "Standard Mean: {0}, {1}, {2}, {3}, {4}\nStandard Deviation: {5}, {6}, {7}, {8}, {9}",
-                archive.ScalerValues.StandardMean.DeltaTime,
-                archive.ScalerValues.StandardMean.X,
-                archive.ScalerValues.StandardMean.Y,
-                archive.ScalerValues.StandardMean.DeltaX,
-                archive.ScalerValues.StandardMean.DeltaY,
-                archive.ScalerValues.StandardDeviation.DeltaTime,
-                archive.ScalerValues.StandardDeviation.X,
-                archive.ScalerValues.StandardDeviation.Y,
-                archive.ScalerValues.StandardDeviation.DeltaX,
-                archive.ScalerValues.StandardDeviation.DeltaY));
+            using (FileStream archiveStream = file.Create())
+            {
+                DatasetHeaderV2 header = new()
+                {
+                    Magic = ArchiveMagicV2,
+                    Version = ArchiveVersionV2,
+                    TotalEntries = writtenHeaders.Count,
+                    Reserved = 0
+                };
+
+                archiveStream.Write(new ReadOnlySpan<byte>(&header, sizeof(DatasetHeaderV2)));
+
+                for (int i = 0; i < writtenHeaders.Count; i++)
+                {
+                    DatasetHeaderEntryV2 entry = writtenHeaders[i];
+                    entry.Start += headerBlockSize;
+                    archiveStream.Write(new ReadOnlySpan<byte>(&entry, sizeof(DatasetHeaderEntryV2)));
+                }
+
+                using FileStream tempContentRead = System.IO.File.OpenRead(tempContentPath);
+                tempContentRead.CopyTo(archiveStream, 1024 * 1024);
+            }
         }
         finally
         {
-            replayProcessor.AntiCheatModelConfig.StandardDeviation = oldScalers.StandardDeviation;
-            replayProcessor.AntiCheatModelConfig.StandardMean = oldScalers.StandardMean;
-        }
-    }
-
-    void RemoveNormalization(DatasetScalerValues scalers)
-    {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
-
-        for (int i = 0; i < Count; i++)
-        {
-            DatasetContentAccessor accessor = GetEntry(i);
-
-            for (int j = 0; j < accessor.Length; j++)
-            {
-                DatasetStepAccessor* step = accessor.Content + j;
-
-                step->DeltaTime = ReplayProcessor.DeNormalize(step->DeltaTime, scalers.StandardMean.DeltaTime, scalers.StandardDeviation.DeltaTime);
-                step->X = ReplayProcessor.DeNormalize(step->X, scalers.StandardMean.X, scalers.StandardDeviation.X);
-                step->Y = ReplayProcessor.DeNormalize(step->Y, scalers.StandardMean.Y, scalers.StandardDeviation.Y);
-                step->DeltaX = ReplayProcessor.DeNormalize(step->DeltaX, scalers.StandardMean.DeltaX, scalers.StandardDeviation.DeltaX);
-                step->DeltaY = ReplayProcessor.DeNormalize(step->DeltaY, scalers.StandardMean.DeltaY, scalers.StandardDeviation.DeltaY);
-            }
-        }
-    }
-
-    void ApplyNormalization(DatasetScalerValues scalers)
-    {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
-
-        for (int i = 0; i < Count; i++)
-        {
-            DatasetContentAccessor accessor = GetEntry(i);
-
-            for (int j = 0; j < accessor.Length; j++)
-            {
-                DatasetStepAccessor* step = accessor.Content + j;
-
-                step->DeltaTime = ReplayProcessor.Normalize(step->DeltaTime, scalers.StandardMean.DeltaTime, scalers.StandardDeviation.DeltaTime);
-                step->X = ReplayProcessor.Normalize(step->X, scalers.StandardMean.X, scalers.StandardDeviation.X);
-                step->Y = ReplayProcessor.Normalize(step->Y, scalers.StandardMean.Y, scalers.StandardDeviation.Y);
-                step->DeltaX = ReplayProcessor.Normalize(step->DeltaX, scalers.StandardMean.DeltaX, scalers.StandardDeviation.DeltaX);
-                step->DeltaY = ReplayProcessor.Normalize(step->DeltaY, scalers.StandardMean.DeltaY, scalers.StandardDeviation.DeltaY);
-            }
-        }
-    }
-
-
-    /// <summary>
-    /// Generates new scaler values for the current dataset
-    /// </summary>
-    /// <param name="config"></param>
-    /// <returns></returns>
-    void UpdateScalerValues(DatasetScalerValues? oldScalers = null, IProgress<double>? progress = null)
-    {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
-
-        if (oldScalers is not null)
-            RemoveNormalization(oldScalers);
-
-        double progressValue = 0;
-
-        float totalDeltaTime = 0;
-        float totalX = 0;
-        float totalY = 0;
-        float totalDeltaX = 0;
-        float totalDeltaY = 0;
-        long totalSteps = 0;
-
-        for (int i = 0; i < Count; i++, progressValue++)
-        {
-            DatasetContentAccessor content = GetEntry(i);
-
-            for (int j = 0; j < content.Length; j++, totalSteps++)
-            {
-                DatasetStepAccessor* step = content.Content + j;
-
-                totalDeltaTime += step->DeltaTime;
-                totalX += step->X;
-                totalY += step->Y;
-                totalDeltaX += step->DeltaX;
-                totalDeltaY += step->DeltaY;
-            }
-
-            progress?.Report(progressValue);
+            if (System.IO.File.Exists(tempContentPath))
+                System.IO.File.Delete(tempContentPath);
         }
 
-        float meanDeltaTime = totalDeltaTime / totalSteps;
-        float meanX = totalX / totalSteps;
-        float meanY = totalY / totalSteps;
-        float meanDeltaX = totalDeltaX / totalSteps;
-        float meanDeltaY = totalDeltaY / totalSteps;
-
-        float totalDevDeltaTime = 0;
-        float totalDevX = 0;
-        float totalDevY = 0;
-        float totalDevDeltaX = 0;
-        float totalDevDeltaY = 0;
-
-        for (int i = 0; i < Count; i++, progressValue++)
-        {
-            DatasetContentAccessor content = GetEntry(i);
-
-            for (int j = 0; j < content.Length; j++, totalSteps++)
-            {
-                DatasetStepAccessor* step = content.Content + j;
-
-                float devDeltaTime = step->DeltaTime - meanDeltaTime;
-                float devX = step->X - meanX;
-                float devY = step->Y - meanY;
-                float devDeltaX = step->DeltaX - meanX;
-                float devDeltaY = step->DeltaY - meanY;
-
-                totalDevDeltaTime += devDeltaTime * devDeltaTime;
-                totalDevX += devX * devX;
-                totalDevY += devY * devY;
-                totalDevDeltaX += devDeltaX * devDeltaX;
-                totalDevDeltaY += devDeltaY * devDeltaY;
-            }
-
-            progress?.Report(progressValue);
-        }
-
-        totalDevDeltaTime /= totalSteps - 1;
-        totalDevX /= totalSteps - 1;
-        totalDevY /= totalSteps - 1;
-        totalDevDeltaX /= totalSteps - 1;
-        totalDevDeltaY /= totalSteps - 1;
-
-        _header->StandardDeviation = new DatasetScaler(
-            (float)Math.Sqrt(totalDevDeltaTime),
-            (float)Math.Sqrt(totalDevX),
-            (float)Math.Sqrt(totalDevY),
-            (float)Math.Sqrt(totalDevDeltaX),
-            (float)Math.Sqrt(totalDevDeltaY));
-
-        _header->StandardMean = new DatasetScaler(
-            meanDeltaTime,
-            meanX,
-            meanY,
-            meanDeltaX,
-            meanDeltaY);
-
-        ScalerValues = new DatasetScalerValues(_header->StandardDeviation, _header->StandardMean);
-
-        ApplyNormalization(ScalerValues);
-    }
-
-    /// <summary>
-    /// Adds the input as a float to the list, the input gets normalized
-    /// <para>if the normalized or input value is NaN it will be replaced by 0</para>
-    /// </summary>
-    /// <param name="values"></param>
-    /// <param name="input"></param>
-    /// <param name="scalerStd"></param>
-    /// <param name="scalerMean"></param>
-    static void AddIgnoreNan(List<float> values, string input, float scalerStd, float scalerMean)
-    {
-        float value = float.Parse(input);
-
-        if (float.IsNaN(value))
-        {
-            values.Add(0);
-        }
-        else
-        {
-            value = ReplayProcessor.Normalize(value, scalerMean, scalerStd);
-
-            if (float.IsNaN(value))
-                value = 0;
-
-            values.Add(value);
-        }
-    }
-
-    /// <summary>
-    /// Gets the token data from the old replay processor in form of text
-    /// </summary>
-    static byte[]? GetTokenDataFromText(Stream replayStream, AntiCheatModelConfig config)
-    {
-        using StreamReader replayReader = new StreamReader(replayStream);
-        List<byte> tempTokenData = new List<byte>();
-
-        bool justContinue = false;
-
-        string? line;
-        while ((line = replayReader.ReadLine()) is not null)
-        {
-            string[] split = line.Split(',');
-
-            if (split.Length < 6)
-                continue;
-
-            List<float> tempTokens = new List<float>(5);
-
-            // if we have any NAN values then replace them with 0
-            AddIgnoreNan(tempTokens, split[0],
-                config.StandardDeviation.DeltaTime,
-                config.StandardMean.DeltaTime);
-            AddIgnoreNan(tempTokens, split[1],
-                config.StandardDeviation.X,
-                config.StandardMean.X);
-            AddIgnoreNan(tempTokens, split[2],
-                config.StandardDeviation.Y,
-                config.StandardMean.Y);
-            AddIgnoreNan(tempTokens, split[3],
-                config.StandardDeviation.DeltaX,
-                config.StandardMean.DeltaX);
-            AddIgnoreNan(tempTokens, split[4],
-                config.StandardDeviation.DeltaY,
-                config.StandardMean.DeltaY);
-
-            switch (split[5].ToLower())
-            {
-                case "m1":
-                    tempTokens.Add(0);
-                    break;
-
-                case "m1m2":
-                    tempTokens.Add(1);
-                    break;
-
-                case "m2":
-                    tempTokens.Add(2);
-                    break;
-
-                default:
-                case "none":
-                    tempTokens.Add(3);
-                    break;
-            }
-
-            foreach (float token in tempTokens)
-                tempTokenData.AddRange(BitConverter.GetBytes(token));
-        }
-
-        if (justContinue)
-            return null;
-
-        return tempTokenData.ToArray();
+        return new DatasetCreationSummary(writtenHeaders.Count, skipped, countsByClass);
     }
 
     ReplayDatasetEntry GetDatasetEntry(int index)
     {
-        DatasetContentAccessor content = GetEntry(index);
-        float[] data = new float[content.Length * sizeof(DatasetStepAccessor) / sizeof(float)];
+        if ((uint)index >= (uint)Count)
+            throw new ArgumentOutOfRangeException(nameof(index));
 
-        Marshal.Copy((nint)content.Content, data, 0, data.Length);
+        DatasetHeaderEntryV2* entry = _headerEntries + index;
+        RawReplayFrame[] frames = new RawReplayFrame[entry->FrameCount];
+
+        if (entry->FrameCount > 0)
+        {
+            byte* src = _fileStart + entry->Start;
+            long byteLen = (long)entry->FrameCount * sizeof(RawReplayFrame);
+
+            fixed (RawReplayFrame* dst = frames)
+            {
+                Buffer.MemoryCopy(src, dst, byteLen, byteLen);
+            }
+        }
 
         return new ReplayDatasetEntry
         {
-            Class = content.Class,
+            Class = (ReplayDatasetClass)entry->Class,
             ReplayTokens = new ReplayTokens
             {
-                Tokens = data
+                RawFrames = frames,
+                Mods = (Mods)entry->Mods,
+                PlayerHash = entry->PlayerHash,
+                BeatmapHash = entry->BeatmapHash
             }
         };
     }
-
-    DatasetContentAccessor GetEntry(int index)
-    {
-        DatasetHeaderEntry* header = _headerEntries + index;
-        byte* start = _fileStart + header->Start;
-
-        return new DatasetContentAccessor
-        {
-            Content = (DatasetStepAccessor*)start,
-            Length = header->Length / sizeof(DatasetStepAccessor),
-            Class = (ReplayDatasetClass)header->Class,
-        };
-    }
-
-    /// <summary>
-    /// Generates a FNV hash out of a byte sequence
-    /// </summary>
-    static ulong CreateFNVHash(byte[] data)
-    {
-        //const ulong fnvOffset = 0xcbf29ce484222325;
-        const ulong fnvPrime = 0x100000001b3;
-
-        ulong hash = 0;
-
-        foreach (byte b in data)
-        {
-            hash ^= b;
-            hash *= fnvPrime;
-        }
-
-        return hash & 0xFFFFFFFFFFFFFFFF;
-    }
-
 }

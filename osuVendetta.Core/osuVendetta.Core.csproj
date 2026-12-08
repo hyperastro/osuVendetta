@@ -19,7 +19,7 @@
   <!-- Package references dependent on plattform and cpu/cuda-->
   <!-- Windows cpu-->
   <PropertyGroup Condition="'$(Configuration)' == 'Release-Win-Cpu' Or '$(Configuration)' == 'Debug-Win-Cpu'">
-    <DefineConstants>WIN_CPU</DefineConstants>
+    <DefineConstants>$(DefineConstants);WIN_CPU</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(Configuration)' == 'Release-Win-Cpu' Or '$(Configuration)' == 'Debug-Win-Cpu'">
@@ -28,7 +28,7 @@
 
   <!-- Windows cuda-->
   <PropertyGroup Condition="'$(Configuration)' == 'Release-Win-Cuda' Or '$(Configuration)' == 'Debug-Win-Cuda'">
-    <DefineConstants>WIN_CUDA</DefineConstants>
+    <DefineConstants>$(DefineConstants);WIN_CUDA</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(Configuration)' == 'Release-Win-Cuda' Or '$(Configuration)' == 'Debug-Win-Cuda'">
@@ -37,7 +37,7 @@
 
   <!-- Linux cpu-->
   <PropertyGroup Condition="'$(Configuration)' == 'Release-Linux-Cpu' Or '$(Configuration)' == 'Debug-Linux-Cpu'">
-    <DefineConstants>LINUX_CPU</DefineConstants>
+    <DefineConstants>$(DefineConstants);LINUX_CPU</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(Configuration)' == 'Release-Linux-Cpu' Or '$(Configuration)' == 'Debug-Linux-Cpu'">
@@ -46,7 +46,7 @@
 
   <!-- Linux cuda-->
   <PropertyGroup Condition="'$(Configuration)' == 'Release-Linux-Cuda' Or '$(Configuration)' == 'Debug-Linux-Cuda'">
-    <DefineConstants>LINUX_CUDA</DefineConstants>
+    <DefineConstants>$(DefineConstants);LINUX_CUDA</DefineConstants>
   </PropertyGroup>
   
   <ItemGroup Condition="'$(Configuration)' == 'Release-Linux-Cuda' Or '$(Configuration)' == 'Debug-Linux-Cuda'">

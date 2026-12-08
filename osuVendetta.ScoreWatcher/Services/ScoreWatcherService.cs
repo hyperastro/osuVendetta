@@ -1,24 +1,16 @@
 ﻿using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using OsuParsers.Beatmaps.Sections;
 using osuVendetta.Core.Anticheat.Data;
 using osuVendetta.Core.AntiCheat;
 using osuVendetta.Core.Replays;
 using osuVendetta.Core.Replays.Data;
+using osuVendetta.Core.Utility;
 using osuVendetta.OsuApi;
 using osuVendetta.OsuApi.Data;
 using osuVendetta.ScoreWatcher.Config;
-using Spectre.Console;
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Linq;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using TorchSharp;
-using TorchSharp.Modules;
 
 namespace osuVendetta.ScoreWatcher.Services;
 
@@ -36,8 +28,13 @@ internal class ScoreWatcherService : IHostedService
 
     string _lastApiScoreCursor;
 
-    public ScoreWatcherService(IHostApplicationLifetime lifetime, IOsuApiClient osuApi, IConfiguration config,
-        IAntiCheatModel antiCheatModel, IReplayProcessor replayProcessor, IDiscordWebhookService discordWebhookService,
+    public ScoreWatcherService(
+        IHostApplicationLifetime lifetime,
+        IOsuApiClient osuApi,
+        IConfiguration config,
+        IAntiCheatModel antiCheatModel,
+        IReplayProcessor replayProcessor,
+        IDiscordWebhookService discordWebhookService,
         ILogger<ScoreWatcherService> logger)
     {
         _lifetime = lifetime;
@@ -59,18 +56,24 @@ internal class ScoreWatcherService : IHostedService
         ValidateSettings();
     }
 
-    public async Task StartAsync(CancellationToken cancellationToken)
+    public Task StartAsync(CancellationToken cancellationToken)
     {
-        _lifetime.ApplicationStarted.Register(async () => await RunAsync(cancellationToken));
+        DeviceType device = TorchDeviceHelper.GetConfiguredDevice(out string statusMessage);
+        _logger.LogInformation("Model: {Version} | {Status}", _antiCheatModel.Config.Version, statusMessage);
+        _antiCheatModel.SetDevice(device);
 
-        using FileStream modelStream = File.OpenRead("Data/model.41.bin");
+        using FileStream modelStream = File.OpenRead(_scoreWatcherOptions.ModelPath);
         using BinaryReader modelReader = new BinaryReader(modelStream);
         _antiCheatModel.Load(modelReader);
+
+        _lifetime.ApplicationStarted.Register(async () => await RunAsync(cancellationToken));
+        return Task.CompletedTask;
     }
 
-    public async Task StopAsync(CancellationToken cancellationToken)
+    public Task StopAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Exiting...");
+        return Task.CompletedTask;
     }
 
     async Task RunAsync(CancellationToken cancellationToken)
@@ -91,7 +94,7 @@ internal class ScoreWatcherService : IHostedService
             if (scoresToProcess.Count == 0)
             {
                 _logger.LogDebug($"No scores found, pausing {_scoreWatcherOptions.DelayIfNoScoresMs} ms");
-                await Task.Delay(_scoreWatcherOptions.DelayIfNoScoresMs);
+                await Task.Delay(_scoreWatcherOptions.DelayIfNoScoresMs, cancellationToken);
             }
 
             await ProcessScores(scoresToProcess, cancellationToken);
@@ -100,17 +103,17 @@ internal class ScoreWatcherService : IHostedService
 
     async Task<List<Score>> GetScoresToProcess(CancellationToken cancellationToken)
     {
-        List<Score> scoresToProcess = new List<Score>(_scoreWatcherOptions.ScoresToCache);
+        List<Score> scoresToProcess = new(_scoreWatcherOptions.ScoresToCache);
         OsuScores? scores = await _osuApi.GetScoresAsync(_lastApiScoreCursor, cancellationToken);
 
         if (scores is null)
             return scoresToProcess;
 
-        _logger.LogDebug($"{scores.scores.Length} scores found, getting {_scoreWatcherOptions.ScoresToCache} random replays...");
+        _logger.LogDebug($"{scores.scores.Length} scores found, caching up to {_scoreWatcherOptions.ScoresToCache} replays...");
 
         _lastApiScoreCursor = scores.cursor_string;
 
-        for (int i = 0; i < scores.scores.Length && i < _scoreWatcherOptions.ScoresToCache; i++)
+        for (int i = 0; i < scores.scores.Length && scoresToProcess.Count < _scoreWatcherOptions.ScoresToCache; i++)
             if (scores.scores[i].has_replay)
                 scoresToProcess.Add(scores.scores[i]);
 
@@ -128,38 +131,41 @@ internal class ScoreWatcherService : IHostedService
 
             if (replayDownloadStream is null)
             {
-                _logger.LogWarning($"Failed to get replay for score {score.id} ({(ulong)score.id})");
+                _logger.LogWarning($"Failed to get replay for score {score.id}");
                 continue;
             }
 
             using MemoryStream replayStream = new MemoryStream();
-            await replayDownloadStream.CopyToAsync(replayStream);
+            await replayDownloadStream.CopyToAsync(replayStream, cancellationToken);
             replayStream.Seek(0, SeekOrigin.Begin);
 
             try
             {
                 _logger.LogInformation($"Processing score {score.id}");
 
-                ReplayTokens tokens = _replayProcessor.CreateTokensParallel(replayStream);
-                AntiCheatModelResult inferenceResult = _antiCheatModel.RunInference(tokens);
+                if (_replayProcessor.TryCreateTokens(replayStream, out ReplayTokens? tokens, out ReplayValidationResult validation, rejectAutoMods: true) && tokens is not null)
+                {
+                    AntiCheatModelResult inferenceResult = _antiCheatModel.RunInference(tokens);
+                    await ProcessScoreResult(score, inferenceResult);
+                }
+                else
+                {
+                    _logger.LogDebug($"Skipping score {score.id}: {validation.ValidationError}");
+                }
 
-                await ProcessScoreResult(score, inferenceResult);
-
-                _logger.LogInformation($"Waiting {_scoreWatcherOptions.DelayBetweenDownloadsMs} before next download");
-                await Task.Delay(_scoreWatcherOptions.DelayBetweenDownloadsMs);
+                _logger.LogInformation($"Waiting {_scoreWatcherOptions.DelayBetweenDownloadsMs} ms before next download");
+                await Task.Delay(_scoreWatcherOptions.DelayBetweenDownloadsMs, cancellationToken);
             }
             catch (Exception ex)
             {
                 _logger.LogError($"Failed to process score {scores[i].id}: {ex}");
 
                 byte[] data = replayStream.ToArray();
-
                 if (data.Length > 0)
                 {
                     string textForm = Encoding.UTF8.GetString(data);
-
                     if (!string.IsNullOrEmpty(textForm))
-                    _logger.LogError($"Extra info: {textForm}");
+                        _logger.LogError($"Extra info: {textForm}");
                 }
             }
         }
@@ -167,27 +173,16 @@ internal class ScoreWatcherService : IHostedService
 
     async Task ProcessScoreResult(Score score, AntiCheatModelResult result)
     {
-        using torch.Tensor resultSigmoid = torch.sigmoid(result.Segments);
-        float[] segments = resultSigmoid.ToArray<float>();
+        float replayProbability = result.ReplayProbability;
+        _logger.LogInformation($"Score {score.id} has replay cheat probability of {replayProbability * 100f:F2} %");
 
-        float averageProbability = 0;
-
-        for (int i = 0; i < segments.Length; i++)
-        {
-            averageProbability += segments[i];
-        }
-
-        averageProbability /= segments.Length;
-
-        _logger.LogInformation($"Score {score.id} has an average probability of {averageProbability} %");
-
-        if (averageProbability < 0.55)
+        if (replayProbability < _scoreWatcherOptions.ReportThreshold)
             return;
 
-        await ReportScore(score, averageProbability, segments);
+        await ReportScore(score, replayProbability, result.Segments);
     }
 
-    async Task ReportScore(Score score, float averageProbability, float[] probabilities)
+    async Task ReportScore(Score score, float replayProbability, float[] probabilities)
     {
         _logger.LogInformation($"Reporting score {score.id}");
 
@@ -198,8 +193,7 @@ internal class ScoreWatcherService : IHostedService
             DateTime = score.ended_at,
             Length = score.ended_at - (score.started_at ?? score.ended_at),
             PlayerId = score.user_id.ToString(),
-            
-            AverageProbability = averageProbability,
+            AverageProbability = replayProbability,
             Probabilities = probabilities
         });
     }
@@ -212,13 +206,11 @@ internal class ScoreWatcherService : IHostedService
         {
             _logger.LogError("Failed to authenticate");
             _lifetime.StopApplication();
-
             return false;
         }
 
         return true;
     }
-
 
     void ValidateSettings()
     {
@@ -237,5 +229,4 @@ internal class ScoreWatcherService : IHostedService
         if (_scoreWatcherOptions.DelayBetweenDownloadsMs <= 0)
             throw new ArgumentOutOfRangeException(nameof(_scoreWatcherOptions.DelayBetweenDownloadsMs), "Cannot be <= 0");
     }
-
 }
