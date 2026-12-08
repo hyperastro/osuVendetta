@@ -995,3 +995,6 @@ $RECYCLE.BIN/
 /osuVendetta.CLI/ConfigDir.cs
 /osuVendetta.CLI/ConfigDir.cs
 /osuVendetta.ScoreWatcher/appsettings.Production.json
+/Dataset/DatasetV1
+/Dataset/DatasetV1.bin
+/AGENTS.md
