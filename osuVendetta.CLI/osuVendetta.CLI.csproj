@@ -9,6 +9,7 @@
     <PlatformTarget>x64</PlatformTarget>
     <Platforms>AnyCPU;x64</Platforms>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release-Win-Cuda|AnyCPU'">
@@ -47,12 +48,19 @@
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="9.0.0" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="9.0.0" />
     <PackageReference Include="Spectre.Console" Version="0.49.2-preview.0.69" />
-    <PackageReference Include="Spectre.Console.Cli" Version="0.49.2-preview.0.69" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\osuVendetta.Core\osuVendetta.Core.csproj" />
     <ProjectReference Include="..\osuVendetta.VendettaNet\osuVendetta.VendettaNet.csproj" />
   </ItemGroup>
+
+  <Target Name="CleanPublishArtifacts" AfterTargets="Publish" Condition="'$(DebugType)' == 'none'">
+    <ItemGroup>
+      <_UnwantedPublishFiles Include="$(PublishDir)*.pdb" />
+      <_UnwantedPublishFiles Include="$(PublishDir)*.sha" />
+    </ItemGroup>
+    <Delete Files="@(_UnwantedPublishFiles)" />
+  </Target>
 
 </Project>
