@@ -47,16 +47,17 @@ public sealed class TrainingMenuPage : MenuPage
 
             ReplayDatasetProvider providerTrain;
             ReplayDatasetProvider providerTest;
+            ReplayDatasetProvider? providerCal;
             int? runMaxEpochs = config.MaxEpochs is > 0 ? config.MaxEpochs : null;
 
             // Interactive pre-flight loop: user can review splits and limit max epochs / swap datasets before starting
             while (true)
             {
-                (providerTrain, providerTest, string valSourceDesc) = BuildProviders(archiveTrain, archiveTest, config);
+                (providerTrain, providerTest, providerCal, string valSourceDesc) = BuildProviders(archiveTrain, archiveTest, config);
 
                 AnsiConsole.Clear();
                 ConsoleTheme.RenderPageHeader("Model Training", _session);
-                RenderPreFlightSummary(config, runMaxEpochs, archiveTrain.File, valSourceDesc, providerTrain, providerTest);
+                RenderPreFlightSummary(config, runMaxEpochs, archiveTrain.File, valSourceDesc, providerTrain, providerTest, providerCal);
 
                 string maxEpochsChoice = runMaxEpochs is int limit
                     ? $"Limit max epochs [grey](currently {limit:N0})[/]"
@@ -178,7 +179,8 @@ public sealed class TrainingMenuPage : MenuPage
                 providerTest,
                 progressDisplay,
                 earlyStoppingPatience: config.EarlyStoppingPatience,
-                earlyStoppingMinDelta: config.EarlyStoppingMinDelta);
+                earlyStoppingMinDelta: config.EarlyStoppingMinDelta,
+                calibrationDatasetProvider: providerCal);
 
             using CancellationTokenSource trainCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             using CancellationTokenSource displayCts = new();
@@ -227,6 +229,38 @@ public sealed class TrainingMenuPage : MenuPage
                             config.ModelPath = bestModelPath;
                             BaseConfig.Save(config);
                             AnsiConsole.MarkupLine("[springgreen2]Saved ModelPath to CLIConfig.json.[/]");
+                        }
+
+                        if (trainer.CalibratedThresholdAtHalfPercentFpr is > 0f and <= 1f &&
+                            (trainer.CalibratedRecallAtHalfPercentFpr > 0f || trainer.CalibratedRecallAt1PercentFpr > 0f))
+                        {
+                            float thr05 = Math.Clamp(trainer.CalibratedThresholdAtHalfPercentFpr, 0.01f, 0.9999f);
+                            float thr10 = Math.Clamp(trainer.CalibratedThresholdAt1PercentFpr, 0.01f, 0.9999f);
+                            float thr01 = Math.Clamp(trainer.CalibratedThresholdAt01PercentFpr, 0.01f, 0.9999f);
+
+                            string opt05 = $"Use ≤ 0.5% FPR threshold ({thr05:F4}, Rec {trainer.CalibratedRecallAtHalfPercentFpr * 100f:F1}%) [Recommended]";
+                            string opt01 = $"Use ≤ 0.1% FPR threshold ({thr01:F4}, Rec {trainer.CalibratedRecallAt01PercentFpr * 100f:F1}%)";
+                            string opt10 = $"Use ≤ 1.0% FPR threshold ({thr10:F4}, Rec {trainer.CalibratedRecallAt1PercentFpr * 100f:F1}%)";
+                            string optKeep = $"Keep current CLIConfig threshold ({config.ClassificationThreshold:F4})";
+
+                            string thrChoice = AnsiConsole.Prompt(
+                                new SelectionPrompt<string>()
+                                    .Title("[cyan1]Apply calibrated low-FPR threshold to CLIConfig?[/]")
+                                    .AddChoices(opt05, opt01, opt10, optKeep));
+
+                            float? selectedThr = thrChoice == opt05 ? thr05
+                                : thrChoice == opt01 ? thr01
+                                : thrChoice == opt10 ? thr10
+                                : null;
+
+                            if (selectedThr is float chosen)
+                            {
+                                config.ClassificationThreshold = chosen;
+                                if (config.SuspiciousThreshold > chosen)
+                                    config.SuspiciousThreshold = MathF.Round(Math.Max(0.01f, chosen * 0.6f), 4);
+                                BaseConfig.Save(config);
+                                AnsiConsole.MarkupLine($"[springgreen2]Saved ClassificationThreshold = {chosen:F4} ({chosen * 100f:F2}%) to CLIConfig.json.[/]");
+                            }
                         }
                     }
                     else if (!string.IsNullOrEmpty(loadErr))
@@ -425,7 +459,7 @@ public sealed class TrainingMenuPage : MenuPage
         }
     }
 
-    static (ReplayDatasetProvider Train, ReplayDatasetProvider Val, string ValSource) BuildProviders(
+    static (ReplayDatasetProvider Train, ReplayDatasetProvider Val, ReplayDatasetProvider? Cal, string ValSource) BuildProviders(
         DatasetArchive archiveTrain,
         DatasetArchive? archiveTest,
         CLIConfig config)
@@ -446,17 +480,35 @@ public sealed class TrainingMenuPage : MenuPage
             }
 
             ReplayDatasetProvider providerTest = new(archiveTest, shuffle: false);
-            return (providerTrain, providerTest, archiveTest.File.FullName);
+            return (providerTrain, providerTest, null, archiveTest.File.FullName);
         }
 
-        // Player-grouped stratified split prevents the same player leaking into validation
-        (int[] trainIdx, int[] valIdx) = archiveTrain.CreateGroupedSplit(
+        int effectiveTotal = config.MaxTrainingReplays > 0
+            ? Math.Min(archiveTrain.Count, config.MaxTrainingReplays)
+            : archiveTrain.Count;
+
+        // When enough replays exist, carve an untouched player-grouped calibration holdout
+        // so Platt scaling & low-FPR thresholds are never fit on the early-stopping validation split
+        float calFraction = effectiveTotal >= 2000
+            ? Math.Clamp(config.ValidationSplitFraction * 0.5f, 0.05f, 0.10f)
+            : 0f;
+
+        (int[] trainIdx, int[] valIdx, int[] calIdx) = archiveTrain.CreateGroupedThreeWaySplit(
             validationFraction: config.ValidationSplitFraction,
+            calibrationFraction: calFraction,
             maxTotalReplays: config.MaxTrainingReplays);
 
         ReplayDatasetProvider splitTrain = new(archiveTrain, shuffle: true, trainIdx);
         ReplayDatasetProvider splitVal = new(archiveTrain, shuffle: false, valIdx);
-        return (splitTrain, splitVal, $"Disjoint stratified split ({config.ValidationSplitFraction * 100f:F0}% held out, 0 overlap)");
+        ReplayDatasetProvider? splitCal = calIdx.Length >= 8
+            ? new ReplayDatasetProvider(archiveTrain, shuffle: false, calIdx)
+            : null;
+
+        string desc = splitCal is not null
+            ? $"Disjoint 3-way player-grouped split ({config.ValidationSplitFraction * 100f:F0}% val + {calFraction * 100f:F0}% untouched cal, 0 overlap)"
+            : $"Disjoint player-grouped split ({config.ValidationSplitFraction * 100f:F0}% held out, 0 overlap)";
+
+        return (splitTrain, splitVal, splitCal, desc);
     }
 
     static int? PromptMaxEpochLimit(CLIConfig config, int? currentLimit)
@@ -487,7 +539,7 @@ public sealed class TrainingMenuPage : MenuPage
             : int.Parse(cleaned);
 
         if (newLimit is null && config.EarlyStoppingPatience <= 0)
-            config.EarlyStoppingPatience = 7;
+            config.EarlyStoppingPatience = 12;
 
         ConsolePrompts.OfferSaveConfig(
             config,
@@ -496,7 +548,7 @@ public sealed class TrainingMenuPage : MenuPage
             {
                 cfg.MaxEpochs = newLimit;
                 if (newLimit is null && cfg.EarlyStoppingPatience <= 0)
-                    cfg.EarlyStoppingPatience = 7;
+                    cfg.EarlyStoppingPatience = 12;
             },
             defaultValue: false);
 
@@ -506,7 +558,7 @@ public sealed class TrainingMenuPage : MenuPage
     static void PromptEarlyStoppingPatience(CLIConfig config, int? currentMaxEpochs)
     {
         int minPatience = currentMaxEpochs is null ? 1 : 0;
-        int defaultPatience = currentMaxEpochs is null && config.EarlyStoppingPatience <= 0 ? 7 : config.EarlyStoppingPatience;
+        int defaultPatience = currentMaxEpochs is null && config.EarlyStoppingPatience <= 0 ? 12 : config.EarlyStoppingPatience;
         string patiencePrompt = currentMaxEpochs is null
             ? "[cyan1]Early stopping patience in epochs (1–100):[/]"
             : "[cyan1]Early stopping patience in epochs (0 = off, 1–100):[/]";
@@ -533,7 +585,8 @@ public sealed class TrainingMenuPage : MenuPage
         FileInfo trainFile,
         string valSourceDesc,
         ReplayDatasetProvider trainProvider,
-        ReplayDatasetProvider valProvider)
+        ReplayDatasetProvider valProvider,
+        ReplayDatasetProvider? calProvider)
     {
         (int trainN, int trainC) = CountClasses(trainProvider);
         (int valN, int valC) = CountClasses(valProvider);
@@ -552,23 +605,36 @@ public sealed class TrainingMenuPage : MenuPage
         table.AddRow(
             "Validation Split",
             $"[white bold]{valN + valC:N0}[/] replays  ([springgreen2]{valN:N0} Normal[/] / [indianred1]{valC:N0} Cheat[/])");
+        if (calProvider is not null)
+        {
+            (int calN, int calC) = CountClasses(calProvider);
+            table.AddRow(
+                "Calibration Holdout",
+                $"[white bold]{calN + calC:N0}[/] replays  ([springgreen2]{calN:N0} Normal[/] / [indianred1]{calC:N0} Cheat[/]) [grey](untouched by early stopping)[/]");
+        }
         int effectivePatience = config.EarlyStoppingPatience > 0
             ? config.EarlyStoppingPatience
-            : (runMaxEpochs is null ? 7 : 0);
+            : (runMaxEpochs is null ? 12 : 0);
 
         string epochsDisplay = runMaxEpochs is int limit
             ? $"[cyan1 bold]{limit:N0}[/] [grey](capped)[/]"
             : "[cyan1 bold]Infinite (∞)[/] [grey](trains until early stopping)[/]";
 
         string earlyStopDisplay = effectivePatience > 0
-            ? $"[springgreen2]Enabled[/] [grey](stop after {effectivePatience} epochs without PR-AUC gain ≥ {config.EarlyStoppingMinDelta:0.####})[/]"
+            ? $"[springgreen2]Enabled[/] [grey](stop after {effectivePatience} epochs without PR-AUC/FPR gain ≥ {config.EarlyStoppingMinDelta:0.####})[/]"
             : "[grey]Disabled[/]";
 
         table.AddRow("Max Epochs", epochsDisplay);
         table.AddRow("Early Stopping", earlyStopDisplay);
+        int microBatch = _session.Model.Config.TrainBatchSize;
+        int gradAccum = Math.Max(1, _session.Model.Config.GradAccumSteps);
+        string batchDisplay = gradAccum > 1
+            ? $"[white]{microBatch * gradAccum}[/] eff. ([grey]{microBatch}×{gradAccum}[/])"
+            : $"[white]{microBatch}[/]";
+
         table.AddRow(
             "Batch / Windows",
-            $"[white]{_session.Model.Config.TrainBatchSize}[/] replays/batch  [grey]|[/]  max [white]{_session.Model.Config.MaxWindowsPerReplayTrain}[/] windows/replay");
+            $"{batchDisplay} replays/step  [grey]|[/]  max [white]{_session.Model.Config.MaxWindowsPerReplayTrain}[/] windows/replay");
         table.AddRow("Best Checkpoint", $"[springgreen2]{Markup.Escape(Path.GetFullPath(DatasetTrainer.BestCheckpointFileName))}[/] [grey](saved on Epoch 1, overwritten only on improvement)[/]");
 
         AnsiConsole.Write(table);

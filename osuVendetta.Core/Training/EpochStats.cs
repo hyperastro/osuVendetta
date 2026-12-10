@@ -18,4 +18,7 @@ public record class EpochStats(
     float AverageNormalProbability = 0f,
     float AverageCheatProbability = 0f,
     bool IsBest = false,
-    int EpochsWithoutImprovement = 0);
+    int EpochsWithoutImprovement = 0,
+    float ThresholdAt1PercentFpr = 0.5f,
+    float RecallAtHalfPercentFpr = 0f,
+    float ThresholdAtHalfPercentFpr = 0.5f);

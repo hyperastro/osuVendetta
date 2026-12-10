@@ -12,13 +12,14 @@ public static class VendettaNetConfigProvider
             Version = new AntiCheatModelVersion
             {
                 DisplayText = "VendettaNet",
-                Major = 3,
+                Major = 5,
                 Minor = 0
             },
 
             InputSize = ReplayFeatureExtractor.FeatureCount,
             FeaturesPerStep = ReplayFeatureExtractor.FeatureCount,
             ModContextSize = ReplayFeatureExtractor.ModContextCount,
+            GlobalStatsSize = ReplayFeatureExtractor.GlobalStatsCount,
             HiddenSize = 128,
             LayerCount = 2,
             OutputSize = outputSize,
@@ -26,8 +27,12 @@ public static class VendettaNetConfigProvider
 
             StepsPerChunk = ReplayFeatureExtractor.DefaultWindowSize,
             WindowStride = ReplayFeatureExtractor.DefaultWindowStride,
-            TrainBatchSize = 16,
-            MaxWindowsPerReplayTrain = 16
+            TrainBatchSize = 8,
+            GradAccumSteps = 4,
+            MaxWindowsPerReplayTrain = 32,
+            Stage3ChunkSize = 128,
+            Stage3ChunkStride = 64,
+            UseTtaByDefault = true
         };
     }
 }

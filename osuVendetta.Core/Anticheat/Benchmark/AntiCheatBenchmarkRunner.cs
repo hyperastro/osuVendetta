@@ -4,7 +4,6 @@ using osuVendetta.Core.AntiCheat;
 using osuVendetta.Core.Replays;
 using osuVendetta.Core.Replays.Data;
 using osuVendetta.Core.Utility;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 
 namespace osuVendetta.Core.Anticheat.Benchmark;
@@ -45,20 +44,71 @@ public class AntiCheatBenchmarkRunner : IAntiCheatBenchmarkRunner
         foreach ((AntiCheatBenchmarkDirectorySetting setting, List<FileInfo> files) in work)
         {
             string label = string.IsNullOrWhiteSpace(setting.Label) ? setting.Directory.Name : setting.Label;
-            ConcurrentBag<AntiCheatBenchmarkReplayResult> replayResults = [];
+            List<AntiCheatBenchmarkReplayResult> replayResults = new(files.Count);
+            const int batchSize = 8;
 
-            Parallel.ForEach(files, replayFile =>
+            for (int start = 0; start < files.Count; start += batchSize)
             {
-                AntiCheatBenchmarkReplayResult? result = RunInference(replayFile, setting);
-                int done = Interlocked.Increment(ref completedCount);
+                int count = Math.Min(batchSize, files.Count - start);
+                (FileInfo File, ReplayTokens? Tokens, double ParseMs)[] parsed = new (FileInfo, ReplayTokens?, double)[count];
 
-                progressReporter.Increment();
-                if (done == totalFiles || done % 8 == 0)
-                    progressReporter.SetProgressTitle($"Benchmarking [{label}] ({done}/{totalFiles})");
+                Parallel.For(0, count, i =>
+                {
+                    FileInfo file = files[start + i];
+                    Stopwatch sw = Stopwatch.StartNew();
+                    try
+                    {
+                        using FileStream replayStream = File.OpenRead(file.FullName);
+                        if (_replayProcessor.TryCreateTokens(replayStream, out ReplayTokens? tokens, out _) && tokens is not null)
+                            parsed[i] = (file, tokens, sw.Elapsed.TotalMilliseconds);
+                    }
+                    catch
+                    {
+                        parsed[i] = (file, null, 0);
+                    }
+                });
 
-                if (result is not null)
-                    replayResults.Add(result);
-            });
+                List<int> validIdx = new(count);
+                List<ReplayTokens> validTokens = new(count);
+                for (int i = 0; i < count; i++)
+                {
+                    if (parsed[i].Tokens is not null)
+                    {
+                        validIdx.Add(i);
+                        validTokens.Add(parsed[i].Tokens!);
+                    }
+                    else
+                    {
+                        completedCount++;
+                        progressReporter.Increment();
+                    }
+                }
+
+                if (validTokens.Count > 0)
+                {
+                    Stopwatch inferSw = Stopwatch.StartNew();
+                    AntiCheatModelResult[] batchResults = _antiCheatModel.RunInferenceBatch(validTokens);
+                    inferSw.Stop();
+                    double perReplayInferMs = inferSw.Elapsed.TotalMilliseconds / validTokens.Count;
+
+                    for (int j = 0; j < validIdx.Count; j++)
+                    {
+                        var item = parsed[validIdx[j]];
+                        AntiCheatModelResult modelRes = batchResults[j];
+                        double elapsedMs = item.ParseMs + perReplayInferMs;
+
+                        AntiCheatBenchmarkReplayResult res = setting.DetailedResultProcessor is not null
+                            ? setting.DetailedResultProcessor(item.File, modelRes, elapsedMs)
+                            : setting.ResultProcessor(modelRes);
+
+                        replayResults.Add(res);
+                        completedCount++;
+                        progressReporter.Increment();
+                    }
+                }
+
+                progressReporter.SetProgressTitle($"Benchmarking [{label}] ({completedCount}/{totalFiles})");
+            }
 
             results.Add(new AntiCheatBenchmarkDirectoryResult(
                 setting.Directory,
@@ -68,28 +118,5 @@ public class AntiCheatBenchmarkRunner : IAntiCheatBenchmarkRunner
         }
 
         return new AntiCheatBenchmarkResult(results.ToArray());
-    }
-
-    AntiCheatBenchmarkReplayResult? RunInference(FileInfo file, AntiCheatBenchmarkDirectorySetting setting)
-    {
-        try
-        {
-            Stopwatch sw = Stopwatch.StartNew();
-            using FileStream replayStream = File.OpenRead(file.FullName);
-            if (!_replayProcessor.TryCreateTokens(replayStream, out ReplayTokens? tokens, out _) || tokens is null)
-                return null;
-
-            AntiCheatModelResult result = _antiCheatModel.RunInference(tokens);
-            sw.Stop();
-
-            if (setting.DetailedResultProcessor is not null)
-                return setting.DetailedResultProcessor(file, result, sw.Elapsed.TotalMilliseconds);
-
-            return setting.ResultProcessor(result);
-        }
-        catch
-        {
-            return null;
-        }
     }
 }

@@ -21,6 +21,7 @@ public sealed class TrainingProgressDisplay : ITrainingTracker
     string _footer = string.Empty;
     bool _stopRequested;
     string? _earlyStopReason;
+    CalibrationSummary? _calibration;
 
     public EpochStats? LastEpoch
     {
@@ -61,6 +62,30 @@ public sealed class TrainingProgressDisplay : ITrainingTracker
     {
         lock (_sync)
             _earlyStopReason = reason;
+    }
+
+    public void SetCalibrationResult(
+        float temperature,
+        float thresholdAt1PercentFpr,
+        float recallAt1PercentFpr,
+        float thresholdAtHalfPercentFpr,
+        float recallAtHalfPercentFpr,
+        float thresholdAt01PercentFpr = 1.0f,
+        float recallAt01PercentFpr = 0f,
+        float logitBias = 0f,
+        bool isHeldOutCalibration = false)
+    {
+        lock (_sync)
+            _calibration = new CalibrationSummary(
+                temperature,
+                logitBias,
+                isHeldOutCalibration,
+                thresholdAt1PercentFpr,
+                recallAt1PercentFpr,
+                thresholdAtHalfPercentFpr,
+                recallAtHalfPercentFpr,
+                thresholdAt01PercentFpr,
+                recallAt01PercentFpr);
     }
 
     public void SetRunMetadata(TrainingRunMetadata metadata)
@@ -209,7 +234,17 @@ public sealed class TrainingProgressDisplay : ITrainingTracker
         if (best is not null)
         {
             AnsiConsole.WriteLine();
-            AnsiConsole.MarkupLine($"[grey]Best checkpoint saved (Epoch #{best.Epoch + 1}, overwritten only on improvement):[/] [springgreen2]{Markup.Escape(Path.GetFullPath(DatasetTrainer.BestCheckpointFileName))}[/]");
+            AnsiConsole.MarkupLine($"[grey]Best checkpoint saved (Epoch #{best.Epoch + 1}, EMA weights, overwritten only on improvement):[/] [springgreen2]{Markup.Escape(Path.GetFullPath(DatasetTrainer.BestCheckpointFileName))}[/]");
+        }
+
+        if (snap.Calibration is { } cal)
+        {
+            string sourceTag = cal.IsHeldOutCalibration ? "untouched holdout" : "validation split";
+            AnsiConsole.MarkupLine(
+                $"[cyan1]Platt Calibration (TTA-matched, {sourceTag}):[/] Temp [white bold]{cal.Temperature:F3}[/], Bias [white bold]{cal.LogitBias:+0.000;-0.000;0.000}[/] (embedded in checkpoint)\n" +
+                $"  [grey]≤ 1.0% FPR:[/] thr [springgreen2 bold]{cal.ThresholdAt1PercentFpr:F4}[/] [grey]({cal.ThresholdAt1PercentFpr * 100f:F2}%, Rec {cal.RecallAt1PercentFpr * 100f:F1}%)[/]  [grey]|[/]  " +
+                $"[grey]≤ 0.5% FPR:[/] thr [gold1 bold]{cal.ThresholdAtHalfPercentFpr:F4}[/] [grey]({cal.ThresholdAtHalfPercentFpr * 100f:F2}%, Rec {cal.RecallAtHalfPercentFpr * 100f:F1}%)[/]  [grey]|[/]  " +
+                $"[grey]≤ 0.1% FPR:[/] thr [cyan1 bold]{cal.ThresholdAt01PercentFpr:F4}[/] [grey]({cal.ThresholdAt01PercentFpr * 100f:F2}%, Rec {cal.RecallAt01PercentFpr * 100f:F1}%)[/]");
         }
     }
 
@@ -256,9 +291,17 @@ public sealed class TrainingProgressDisplay : ITrainingTracker
             ? "[gold1 bold]Stopping after current step...[/]"
             : "[grey]Ctrl+C to stop gracefully[/]";
 
-        string bestNote = snap.BestEpoch is not null
-            ? $"[gold1 bold]★ Best: Ep {snap.BestEpoch.Epoch + 1}[/] [grey](PR-AUC {snap.BestEpoch.PrAuc:F4} | Rec@1% {snap.BestEpoch.RecallAt1PercentFpr * 100f:F1}%)[/]"
-            : "[grey]Best: awaiting Epoch 1[/]";
+        string bestNote;
+        if (snap.BestEpoch is not null)
+        {
+            int bestNeg = snap.BestEpoch.TrueNegatives + snap.BestEpoch.FalsePositives;
+            float bestFpr = bestNeg > 0 ? snap.BestEpoch.FalsePositives / (float)bestNeg : 0f;
+            bestNote = $"[gold1 bold]★ Best: Ep {snap.BestEpoch.Epoch + 1}[/] [grey](PR-AUC {snap.BestEpoch.PrAuc:F4} | FPR {bestFpr * 100f:F2}%)[/]";
+        }
+        else
+        {
+            bestNote = "[grey]Best: awaiting Epoch 1[/]";
+        }
 
         string patienceNote = string.Empty;
         if (meta is { EarlyStoppingPatience: > 0 })
@@ -299,24 +342,37 @@ public sealed class TrainingProgressDisplay : ITrainingTracker
             displayEpoch = Math.Min(displayEpoch, totalEpochs);
 
         TrainingState phase = step?.Phase ?? snap.State;
-        string phaseBadge = phase == TrainingState.Training
-            ? "[black on cyan1 bold] TRAINING [/]"
-            : "[black on mediumpurple1 bold] VALIDATING [/]";
+        string phaseBadge = phase switch
+        {
+            TrainingState.Training => "[black on cyan1 bold] TRAINING [/]",
+            TrainingState.Calibrating => "[black on gold1 bold] CALIBRATING [/]",
+            _ => "[black on mediumpurple1 bold] VALIDATING [/]"
+        };
 
         int current = step?.CurrentItem ?? snap.CurrentProgress;
         int max = Math.Max(1, step?.TotalItems ?? snap.MaxProgress);
         double pct = Math.Clamp(current / (double)max, 0.0, 1.0);
-        string barColor = phase == TrainingState.Training ? "cyan1" : "mediumpurple1";
+        string barColor = phase switch
+        {
+            TrainingState.Training => "cyan1",
+            TrainingState.Calibrating => "gold1",
+            _ => "mediumpurple1"
+        };
         string bar = ConsoleTheme.RenderBar(pct, 46, barColor);
 
-        string epochText = totalEpochs > 0
-            ? $"[white bold]Epoch {displayEpoch} / {totalEpochs}[/]"
-            : $"[white bold]Epoch {displayEpoch} / ∞[/]";
+        string epochText = phase == TrainingState.Calibrating
+            ? "[white bold]Temperature & Low-FPR Calibration[/]"
+            : totalEpochs > 0
+                ? $"[white bold]Epoch {displayEpoch} / {totalEpochs}[/]"
+                : $"[white bold]Epoch {displayEpoch} / ∞[/]";
 
         string stepText = step is not null
-            ? (phase == TrainingState.Training
-                ? $"[grey]Batch:[/] [white]{step.CurrentStep}/{step.TotalSteps}[/]  [grey]Replays:[/] [white]{current:N0}/{max:N0}[/]"
-                : $"[grey]Val Replays:[/] [white]{current:N0}/{max:N0}[/]")
+            ? phase switch
+            {
+                TrainingState.Training => $"[grey]Batch:[/] [white]{step.CurrentStep}/{step.TotalSteps}[/]  [grey]Replays:[/] [white]{current:N0}/{max:N0}[/]",
+                TrainingState.Calibrating => $"[grey]Cal Replays:[/] [white]{current:N0}/{max:N0}[/]",
+                _ => $"[grey]Val Replays:[/] [white]{current:N0}/{max:N0}[/]"
+            }
             : $"[grey]Progress:[/] [white]{current:N0}/{max:N0}[/]";
 
         string phaseEta = "--";
@@ -331,7 +387,7 @@ public sealed class TrainingProgressDisplay : ITrainingTracker
         }
 
         string lossLabel = phase == TrainingState.Training ? "Train Loss" : "Val Loss";
-        string lossText = step is not null
+        string lossText = step is not null && phase != TrainingState.Calibrating
             ? (phase == TrainingState.Training
                 ? $"[white bold]{step.RunningLoss:F4}[/] [grey](batch {step.LastLoss:F4})[/]"
                 : $"[white bold]{step.RunningLoss:F4}[/]")
@@ -344,7 +400,9 @@ public sealed class TrainingProgressDisplay : ITrainingTracker
         string speedText = step is not null
             ? (phase == TrainingState.Training
                 ? $"[cyan1]{step.ReplaysPerSecond:F1} rep/s[/] [grey]({step.StepsPerSecond:F1} step/s)[/]"
-                : $"[mediumpurple1]{step.ReplaysPerSecond:F1} rep/s[/]")
+                : phase == TrainingState.Calibrating
+                    ? $"[gold1]{step.ReplaysPerSecond:F1} rep/s[/]"
+                    : $"[mediumpurple1]{step.ReplaysPerSecond:F1} rep/s[/]")
             : "[grey]-[/]";
 
         string elapsedText = step is not null
@@ -461,8 +519,13 @@ public sealed class TrainingProgressDisplay : ITrainingTracker
 
         stats.AddRow(
             "[grey]Recall @ 1% FPR[/]",
-            $"[springgreen2 bold]{latest.RecallAt1PercentFpr * 100f:F2}%[/]",
+            $"[springgreen2 bold]{latest.RecallAt1PercentFpr * 100f:F2}%[/] [grey](≥{latest.ThresholdAt1PercentFpr:F3})[/]",
             prev is not null ? ConsoleTheme.FormatDelta(latest.RecallAt1PercentFpr, prev.RecallAt1PercentFpr, higherIsBetter: true, format: "F2", scale: 100f) + "[grey]%[/]" : "[grey]-[/]");
+
+        stats.AddRow(
+            "[grey]Recall @ 0.5% FPR[/]",
+            $"[springgreen2]{latest.RecallAtHalfPercentFpr * 100f:F2}%[/] [grey](≥{latest.ThresholdAtHalfPercentFpr:F3})[/]",
+            prev is not null ? ConsoleTheme.FormatDelta(latest.RecallAtHalfPercentFpr, prev.RecallAtHalfPercentFpr, higherIsBetter: true, format: "F2", scale: 100f) + "[grey]%[/]" : "[grey]-[/]");
 
         stats.AddRow(
             "[grey]Replay F1[/]",
@@ -574,9 +637,21 @@ public sealed class TrainingProgressDisplay : ITrainingTracker
                 MaxProgress,
                 _footer,
                 _stopRequested,
-                _earlyStopReason);
+                _earlyStopReason,
+                _calibration);
         }
     }
+
+    readonly record struct CalibrationSummary(
+        float Temperature,
+        float LogitBias,
+        bool IsHeldOutCalibration,
+        float ThresholdAt1PercentFpr,
+        float RecallAt1PercentFpr,
+        float ThresholdAtHalfPercentFpr,
+        float RecallAtHalfPercentFpr,
+        float ThresholdAt01PercentFpr,
+        float RecallAt01PercentFpr);
 
     readonly record struct Snapshot(
         TrainingRunMetadata? Metadata,
@@ -588,6 +663,7 @@ public sealed class TrainingProgressDisplay : ITrainingTracker
         int MaxProgress,
         string Footer,
         bool StopRequested,
-        string? EarlyStopReason);
+        string? EarlyStopReason,
+        CalibrationSummary? Calibration);
 }
 

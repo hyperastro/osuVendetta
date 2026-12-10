@@ -2,7 +2,6 @@ using osuVendetta.Core.Anticheat.Data;
 using osuVendetta.Core.AntiCheat;
 using osuVendetta.Core.Replays;
 using osuVendetta.Core.Replays.Data;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 
 namespace osuVendetta.CLI.Services;
@@ -24,70 +23,85 @@ internal sealed class InferenceService : IInferenceService
         CancellationToken cancellationToken = default)
     {
         Stopwatch totalSw = Stopwatch.StartNew();
-        ConcurrentBag<ReplayInferenceEntry> entries = [];
-        ConcurrentBag<ReplayInferenceFailure> failures = [];
+        List<ReplayInferenceEntry> entries = new(replayFiles.Count);
+        List<ReplayInferenceFailure> failures = [];
 
         int total = replayFiles.Count;
         int completed = 0;
+        const int inferenceBatchSize = 8;
 
-        ParallelOptions options = new()
+        for (int start = 0; start < total && !cancellationToken.IsCancellationRequested; start += inferenceBatchSize)
         {
-            CancellationToken = cancellationToken
-        };
+            int count = Math.Min(inferenceBatchSize, total - start);
+            (FileInfo File, ReplayTokens? Tokens, string? Error, double ParseMs)[] parsed =
+                new (FileInfo, ReplayTokens?, string?, double)[count];
 
-        try
-        {
-            Parallel.ForEach(replayFiles, options, replayFile =>
+            Parallel.For(0, count, i =>
             {
-                Stopwatch itemSw = Stopwatch.StartNew();
+                FileInfo replayFile = replayFiles[start + i];
+                Stopwatch parseSw = Stopwatch.StartNew();
                 try
                 {
                     using FileStream replayStream = File.OpenRead(replayFile.FullName);
                     if (!_replayProcessor.TryCreateTokens(replayStream, out ReplayTokens? tokens, out ReplayValidationResult validation) || tokens is null)
                     {
-                        failures.Add(new ReplayInferenceFailure(
-                            replayFile.Name,
-                            replayFile.FullName,
-                            validation.ValidationError ?? "Invalid or unsupported replay"));
+                        parsed[i] = (replayFile, null, validation.ValidationError ?? "Invalid or unsupported replay", parseSw.Elapsed.TotalMilliseconds);
                     }
                     else
                     {
-                        AntiCheatModelResult modelResult = _model.RunInference(tokens);
-                        itemSw.Stop();
-
-                        int durationMs = ComputeDurationMs(tokens.RawFrames);
-
-                        entries.Add(new ReplayInferenceEntry(
-                            FileName: replayFile.Name,
-                            FilePath: replayFile.FullName,
-                            ModelResult: modelResult,
-                            Mods: tokens.Mods,
-                            FrameCount: tokens.RawFrames.Length,
-                            DurationMs: durationMs,
-                            ElapsedMs: itemSw.Elapsed.TotalMilliseconds));
+                        parsed[i] = (replayFile, tokens, null, parseSw.Elapsed.TotalMilliseconds);
                     }
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
                 }
                 catch (Exception ex)
                 {
-                    failures.Add(new ReplayInferenceFailure(
-                        replayFile.Name,
-                        replayFile.FullName,
-                        ex.Message));
-                }
-                finally
-                {
-                    int done = Interlocked.Increment(ref completed);
-                    onProgress?.Invoke(done, total, replayFile.Name);
+                    parsed[i] = (replayFile, null, ex.Message, parseSw.Elapsed.TotalMilliseconds);
                 }
             });
-        }
-        catch (OperationCanceledException)
-        {
-            // Return partial results collected before cancellation
+
+            List<int> validIndices = new(count);
+            List<ReplayTokens> validTokens = new(count);
+            for (int i = 0; i < count; i++)
+            {
+                if (parsed[i].Tokens is not null)
+                {
+                    validIndices.Add(i);
+                    validTokens.Add(parsed[i].Tokens!);
+                }
+                else
+                {
+                    failures.Add(new ReplayInferenceFailure(
+                        parsed[i].File.Name,
+                        parsed[i].File.FullName,
+                        parsed[i].Error ?? "Invalid or unsupported replay"));
+                    completed++;
+                    onProgress?.Invoke(completed, total, parsed[i].File.Name);
+                }
+            }
+
+            if (validTokens.Count > 0 && !cancellationToken.IsCancellationRequested)
+            {
+                Stopwatch inferSw = Stopwatch.StartNew();
+                AntiCheatModelResult[] batchResults = _model.RunInferenceBatch(validTokens);
+                inferSw.Stop();
+                double perReplayInferMs = inferSw.Elapsed.TotalMilliseconds / validTokens.Count;
+
+                for (int j = 0; j < validIndices.Count; j++)
+                {
+                    var item = parsed[validIndices[j]];
+                    ReplayTokens tok = item.Tokens!;
+                    entries.Add(new ReplayInferenceEntry(
+                        FileName: item.File.Name,
+                        FilePath: item.File.FullName,
+                        ModelResult: batchResults[j],
+                        Mods: tok.Mods,
+                        FrameCount: tok.RawFrames.Length,
+                        DurationMs: ComputeDurationMs(tok.RawFrames),
+                        ElapsedMs: item.ParseMs + perReplayInferMs));
+
+                    completed++;
+                    onProgress?.Invoke(completed, total, item.File.Name);
+                }
+            }
         }
 
         totalSw.Stop();

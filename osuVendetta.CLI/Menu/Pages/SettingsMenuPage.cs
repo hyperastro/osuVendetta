@@ -139,7 +139,7 @@ public sealed class SettingsMenuPage : MenuPage
 
                     config.MaxEpochs = newMax;
                     if (newMax is null && config.EarlyStoppingPatience <= 0)
-                        config.EarlyStoppingPatience = 7;
+                        config.EarlyStoppingPatience = 12;
 
                     BaseConfig.Save(config);
                     statusBanner = newMax is null
@@ -233,23 +233,23 @@ public sealed class SettingsMenuPage : MenuPage
                 case "Classification & Suspicious Thresholds":
                 {
                     float cheatThr = AnsiConsole.Prompt(
-                        new TextPrompt<float>("[cyan1]Cheat classification threshold (0.05 – 0.99):[/]")
+                        new TextPrompt<float>("[cyan1]Cheat classification threshold (0.05 – 0.9999):[/]")
                             .DefaultValue(config.ClassificationThreshold)
-                            .Validate(v => v is >= 0.05f and <= 0.99f
+                            .Validate(v => v is >= 0.05f and <= 0.9999f
                                 ? ValidationResult.Success()
-                                : ValidationResult.Error("[indianred1]Enter a value between 0.05 and 0.99.[/]")));
+                                : ValidationResult.Error("[indianred1]Enter a value between 0.05 and 0.9999.[/]")));
 
                     float suspThr = AnsiConsole.Prompt(
-                        new TextPrompt<float>($"[cyan1]Suspicious warning threshold (0.01 – {cheatThr:F2}):[/]")
+                        new TextPrompt<float>($"[cyan1]Suspicious warning threshold (0.01 – {cheatThr:F4}):[/]")
                             .DefaultValue(Math.Min(config.SuspiciousThreshold, cheatThr))
                             .Validate(v => v >= 0.01f && v <= cheatThr
                                 ? ValidationResult.Success()
-                                : ValidationResult.Error($"[indianred1]Enter a value between 0.01 and {cheatThr:F2}.[/]")));
+                                : ValidationResult.Error($"[indianred1]Enter a value between 0.01 and {cheatThr:F4}.[/]")));
 
                     config.ClassificationThreshold = cheatThr;
                     config.SuspiciousThreshold = suspThr;
                     BaseConfig.Save(config);
-                    statusBanner = $"[springgreen2]Updated thresholds: Suspicious ≥ {suspThr * 100f:F0}%, Cheat ≥ {cheatThr * 100f:F0}%.[/]";
+                    statusBanner = $"[springgreen2]Updated thresholds: Suspicious ≥ {suspThr * 100f:F2}%, Cheat ≥ {cheatThr * 100f:F2}%.[/]";
                     break;
                 }
 
@@ -347,7 +347,7 @@ public sealed class SettingsMenuPage : MenuPage
         table.AddRow("MaxTrainingReplays", config.MaxTrainingReplays > 0 ? $"[white]{config.MaxTrainingReplays:N0}[/]" : "[grey]Unlimited (0)[/]", "[grey]-[/]");
         table.AddRow("Benchmark Normal Dir", FormatPathCell(config.ModelBenchmarkNormalDatasetDirectory), DirStatus(config.ModelBenchmarkNormalDatasetDirectory));
         table.AddRow("Benchmark Relax Dir", FormatPathCell(config.ModelBenchmarkRelaxDatasetDirectory), DirStatus(config.ModelBenchmarkRelaxDatasetDirectory));
-        table.AddRow("Thresholds (Susp / Cheat)", $"[gold1]{config.SuspiciousThreshold * 100f:F0}%[/] [grey]/[/] [indianred1]{config.ClassificationThreshold * 100f:F0}%[/]", "[grey]-[/]");
+        table.AddRow("Thresholds (Susp / Cheat)", $"[gold1]{config.SuspiciousThreshold * 100f:F2}%[/] [grey]/[/] [indianred1]{config.ClassificationThreshold * 100f:F2}%[/]", "[grey]-[/]");
 
         AnsiConsole.Write(table);
     }

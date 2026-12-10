@@ -31,6 +31,8 @@ public static class BenchmarkRenderer
         AnsiConsole.WriteLine();
         RenderMetricsAndConfusionMatrix(allReplays, threshold);
 
+        RenderOperatingPointsTable(allReplays);
+
         AnsiConsole.WriteLine();
         RenderDirectoryBreakdown(result.DirectoryResults, threshold);
 
@@ -62,7 +64,7 @@ public static class BenchmarkRenderer
         Table perf = new Table()
             .Border(TableBorder.Rounded)
             .BorderStyle(new Style(Color.Grey35))
-            .Title($"[bold cyan1]Benchmark Execution Summary[/] [grey](Threshold: {threshold * 100f:F0}%)[/]")
+            .Title($"[bold cyan1]Benchmark Execution Summary[/] [grey](Threshold: {threshold * 100f:F2}%)[/]")
             .AddColumns(
                 new TableColumn("[grey]Discovered[/]").RightAligned(),
                 new TableColumn("[grey]Processed[/]").RightAligned(),
@@ -128,6 +130,7 @@ public static class BenchmarkRenderer
         float prAuc = AntiCheatMetrics.ComputePrAuc(scores, labels);
         (float recAt1Fpr, float thrAt1Fpr) = AntiCheatMetrics.ComputeRecallAndThresholdAtFpr(scores, labels, 0.01f);
         (float recAt05Fpr, float thrAt05Fpr) = AntiCheatMetrics.ComputeRecallAndThresholdAtFpr(scores, labels, 0.005f);
+        (float recAt01Fpr, float thrAt01Fpr) = AntiCheatMetrics.ComputeRecallAndThresholdAtFpr(scores, labels, 0.001f);
 
         float normalMean = normalCount > 0 ? (float)(normalProbSum / normalCount) : 0f;
         float cheatMean = cheatCount > 0 ? (float)(cheatProbSum / cheatCount) : 0f;
@@ -202,15 +205,74 @@ public static class BenchmarkRenderer
             "[grey]Recall (TPR)[/]",
             $"[white]{recall * 100f:F2}%[/]",
             "[grey]Rec @ 1.0% FPR[/]",
-            $"[springgreen2 bold]{recAt1Fpr * 100f:F2}%[/] [grey](≥{thrAt1Fpr:F2})[/]");
+            $"[springgreen2 bold]{recAt1Fpr * 100f:F2}%[/] [grey](≥{thrAt1Fpr:F4})[/]");
 
         metricsTable.AddRow(
             "[grey]False Pos Rate[/]",
             $"[{fprColor} bold]{fpr * 100f:F2}%[/]",
             "[grey]Rec @ 0.5% FPR[/]",
-            $"[springgreen2]{recAt05Fpr * 100f:F2}%[/] [grey](≥{thrAt05Fpr:F2})[/]");
+            $"[springgreen2]{recAt05Fpr * 100f:F2}%[/] [grey](≥{thrAt05Fpr:F4})[/]");
+
+        metricsTable.AddRow(
+            "[grey]Active Thr[/]",
+            $"[cyan1]{threshold:F4}[/] [grey]({threshold * 100f:F2}%)[/]",
+            "[grey]Rec @ 0.1% FPR[/]",
+            $"[cyan1]{recAt01Fpr * 100f:F2}%[/] [grey](≥{thrAt01Fpr:F4})[/]");
 
         AnsiConsole.Write(new Columns(cmTable, metricsTable).Collapse());
+    }
+
+    static void RenderOperatingPointsTable(List<AntiCheatBenchmarkReplayResult> allReplays)
+    {
+        bool hasNormal = false;
+        bool hasCheat = false;
+        List<float> scores = new(allReplays.Count);
+        List<bool> labels = new(allReplays.Count);
+
+        foreach (AntiCheatBenchmarkReplayResult r in allReplays)
+        {
+            scores.Add(r.Probability);
+            labels.Add(r.ExpectedCheat);
+            if (r.ExpectedCheat) hasCheat = true;
+            else hasNormal = true;
+        }
+
+        if (!hasNormal || !hasCheat)
+            return;
+
+        float[] targetFprs = [0.0f, 0.001f, 0.005f, 0.01f, 0.02f];
+
+        Table table = new Table()
+            .Border(TableBorder.Rounded)
+            .BorderStyle(new Style(Color.Grey35))
+            .Title("[bold]Low-FPR Operating Points (Threshold Sweep)[/]")
+            .AddColumns(
+                new TableColumn("[grey]Target FPR[/]").RightAligned(),
+                new TableColumn("[grey]Threshold[/]").RightAligned(),
+                new TableColumn("[grey]Actual FPR[/]").RightAligned(),
+                new TableColumn("[grey]FPs / Legit[/]").RightAligned(),
+                new TableColumn("[grey]Recall (TPR)[/]").RightAligned(),
+                new TableColumn("[grey]Precision[/]").RightAligned(),
+                new TableColumn("[grey]F1[/]").RightAligned());
+
+        foreach (float target in targetFprs)
+        {
+            AntiCheatMetrics.ThresholdOperatingPoint op = AntiCheatMetrics.ComputeOperatingPointAtFpr(scores, labels, target);
+            int totalLegit = op.TrueNegatives + op.FalsePositives;
+            string fprColor = op.ActualFpr <= 0.005f ? "springgreen2" : op.ActualFpr <= 0.01f ? "gold1" : "indianred1";
+
+            table.AddRow(
+                $"[white]≤ {target * 100f:F1}%[/]",
+                $"[cyan1 bold]{op.Threshold:F4}[/] [grey]({op.Threshold * 100f:F2}%)[/]",
+                $"[{fprColor}]{op.ActualFpr * 100f:F2}%[/]",
+                op.FalsePositives > 0 ? $"[gold1]{op.FalsePositives:N0}[/] [grey]/ {totalLegit:N0}[/]" : $"[springgreen2]0[/] [grey]/ {totalLegit:N0}[/]",
+                $"[springgreen2 bold]{op.Recall * 100f:F2}%[/]",
+                $"[white]{op.Precision * 100f:F2}%[/]",
+                $"[grey]{op.F1:F4}[/]");
+        }
+
+        AnsiConsole.WriteLine();
+        AnsiConsole.Write(table);
     }
 
     static void RenderDirectoryBreakdown(AntiCheatBenchmarkDirectoryResult[] directoryResults, float threshold)

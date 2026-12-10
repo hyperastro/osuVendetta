@@ -23,7 +23,7 @@ public sealed class InferenceMenuPage : MenuPage
     public override async Task<MenuPageResponse> DisplayAsync(CancellationToken cancellationToken = default)
     {
         CLIConfig config = BaseConfig.Load<CLIConfig>();
-        float cheatThreshold = Math.Clamp(config.ClassificationThreshold, 0.01f, 0.99f);
+        float cheatThreshold = Math.Clamp(config.ClassificationThreshold, 0.01f, 0.9999f);
         float suspiciousThreshold = Math.Clamp(config.SuspiciousThreshold, 0.01f, cheatThreshold);
 
         ConsoleTheme.RenderPageHeader("Replay Inference", _session);

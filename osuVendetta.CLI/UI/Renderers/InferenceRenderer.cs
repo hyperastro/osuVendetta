@@ -53,7 +53,7 @@ public static class InferenceRenderer
             "[grey]Cheat Probability[/]",
             $"{ConsoleTheme.FormatProbability(prob, cheatThreshold, suspiciousThreshold)}  {probBar}",
             "[grey]Raw Logit[/]",
-            $"[white]{r.ReplayLogit:+0.000;-0.000;0.000}[/] [grey](thr {cheatThreshold * 100f:F0}%)[/]");
+            $"[white]{r.ReplayLogit:+0.000;-0.000;0.000}[/] [grey](thr {cheatThreshold * 100f:F2}%)[/]");
 
         summaryGrid.AddRow(
             "[grey]Mods / Duration[/]",
@@ -218,7 +218,7 @@ public static class InferenceRenderer
 
         string content =
             $"[grey]{startLabel}[/] {strip} [grey]{endLabel}[/]\n" +
-            $"[grey]Legend:[/] [springgreen2]░[/] <15%  [springgreen2]▒[/] 15–{suspiciousThreshold * 100f:F0}%  [gold1]▓[/] {suspiciousThreshold * 100f:F0}–{cheatThreshold * 100f:F0}%  [indianred1]█[/] ≥{cheatThreshold * 100f:F0}%";
+            $"[grey]Legend:[/] [springgreen2]░[/] <15%  [springgreen2]▒[/] 15–{suspiciousThreshold * 100f:F1}%  [gold1]▓[/] {suspiciousThreshold * 100f:F1}–{cheatThreshold * 100f:F2}%  [indianred1]█[/] ≥{cheatThreshold * 100f:F2}%";
 
         Panel timelinePanel = new Panel(new Markup(content))
             .Header("[bold cyan1] Chronological Suspicion Timeline [/]")

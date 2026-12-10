@@ -40,7 +40,9 @@ public static class ConsoleTheme
         string weightsMarkup;
         if (session.HasLoadedWeights)
         {
-            weightsMarkup = $"[springgreen2]{Markup.Escape(Path.GetFileName(session.LoadedModelPath!))}[/]";
+            float temp = session.Model.Temperature;
+            string tempTag = MathF.Abs(temp - 1.0f) > 1e-3f ? $" [grey](T={temp:F2})[/]" : string.Empty;
+            weightsMarkup = $"[springgreen2]{Markup.Escape(Path.GetFileName(session.LoadedModelPath!))}[/]{tempTag}";
         }
         else if (!string.IsNullOrEmpty(session.LastLoadError))
         {

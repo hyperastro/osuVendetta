@@ -3,7 +3,8 @@
 public enum TrainingState
 {
     Training,
-    Testing
+    Testing,
+    Calibrating
 }
 
 public sealed record class TrainingRunMetadata(
@@ -62,4 +63,14 @@ public interface ITrainingTracker
     void SetRunMetadata(TrainingRunMetadata metadata) { }
     void ReportStep(TrainingStepUpdate update) { }
     void MarkStoppedEarly(string reason) { }
+    void SetCalibrationResult(
+        float temperature,
+        float thresholdAt1PercentFpr,
+        float recallAt1PercentFpr,
+        float thresholdAtHalfPercentFpr,
+        float recallAtHalfPercentFpr,
+        float thresholdAt01PercentFpr = 1.0f,
+        float recallAt01PercentFpr = 0f,
+        float logitBias = 0f,
+        bool isHeldOutCalibration = false) { }
 }

@@ -66,7 +66,16 @@ internal class ScoreWatcherService : IHostedService
         using BinaryReader modelReader = new BinaryReader(modelStream);
         _antiCheatModel.Load(modelReader);
 
-        _lifetime.ApplicationStarted.Register(async () => await RunAsync(cancellationToken));
+        _logger.LogInformation(
+            "Loaded weights '{ModelPath}' (Temp: {Temp:F3}, Bias: {Bias:+0.000;-0.000;0.000} | ReportThreshold: {Threshold:F4} ({ThresholdPct:F2}%) | MinFrames: {MinFrames})",
+            _scoreWatcherOptions.ModelPath,
+            _antiCheatModel.Temperature,
+            _antiCheatModel.LogitBias,
+            _scoreWatcherOptions.ReportThreshold,
+            _scoreWatcherOptions.ReportThreshold * 100f,
+            _scoreWatcherOptions.MinFramesToAnalyze);
+
+        _lifetime.ApplicationStarted.Register(() => _ = RunAsync(_lifetime.ApplicationStopping));
         return Task.CompletedTask;
     }
 
@@ -145,8 +154,19 @@ internal class ScoreWatcherService : IHostedService
 
                 if (_replayProcessor.TryCreateTokens(replayStream, out ReplayTokens? tokens, out ReplayValidationResult validation, rejectAutoMods: true) && tokens is not null)
                 {
-                    AntiCheatModelResult inferenceResult = _antiCheatModel.RunInference(tokens);
-                    await ProcessScoreResult(score, inferenceResult);
+                    if (_scoreWatcherOptions.MinFramesToAnalyze > 0 && tokens.RawFrames.Length < _scoreWatcherOptions.MinFramesToAnalyze)
+                    {
+                        _logger.LogDebug(
+                            "Skipping score {ScoreId}: too few gameplay frames ({Frames} < {MinFrames})",
+                            score.id,
+                            tokens.RawFrames.Length,
+                            _scoreWatcherOptions.MinFramesToAnalyze);
+                    }
+                    else
+                    {
+                        AntiCheatModelResult inferenceResult = _antiCheatModel.RunInference(tokens);
+                        await ProcessScoreResult(score, inferenceResult);
+                    }
                 }
                 else
                 {
@@ -215,7 +235,7 @@ internal class ScoreWatcherService : IHostedService
     void ValidateSettings()
     {
         if (string.IsNullOrEmpty(_osuApiOptions.ClientToken))
-            throw new ArgumentNullException(_osuApiOptions.ClientToken, "Cannot be null or empty");
+            throw new ArgumentNullException(nameof(_osuApiOptions.ClientToken), "Cannot be null or empty");
 
         if (_osuApiOptions.ClientId <= 0)
             throw new ArgumentOutOfRangeException(nameof(_osuApiOptions.ClientId), "Cannot be <= 0");
@@ -228,5 +248,11 @@ internal class ScoreWatcherService : IHostedService
 
         if (_scoreWatcherOptions.DelayBetweenDownloadsMs <= 0)
             throw new ArgumentOutOfRangeException(nameof(_scoreWatcherOptions.DelayBetweenDownloadsMs), "Cannot be <= 0");
+
+        if (!float.IsFinite(_scoreWatcherOptions.ReportThreshold) || _scoreWatcherOptions.ReportThreshold <= 0f || _scoreWatcherOptions.ReportThreshold > 1f)
+            throw new ArgumentOutOfRangeException(nameof(_scoreWatcherOptions.ReportThreshold), "Must be within (0, 1]");
+
+        if (_scoreWatcherOptions.MinFramesToAnalyze < 0)
+            throw new ArgumentOutOfRangeException(nameof(_scoreWatcherOptions.MinFramesToAnalyze), "Cannot be < 0");
     }
 }

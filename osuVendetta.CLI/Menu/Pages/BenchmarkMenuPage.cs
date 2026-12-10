@@ -5,6 +5,7 @@ using osuVendetta.Core.Anticheat.Benchmark;
 using osuVendetta.Core.Anticheat.Benchmark.Data;
 using osuVendetta.Core.Anticheat.Data;
 using osuVendetta.Core.Configuration;
+using osuVendetta.Core.Training.Utility;
 using osuVendetta.Core.Utility;
 using Spectre.Console;
 using System.Diagnostics;
@@ -27,7 +28,7 @@ public sealed class BenchmarkMenuPage : MenuPage
     public override async Task<MenuPageResponse> DisplayAsync(CancellationToken cancellationToken = default)
     {
         CLIConfig config = BaseConfig.Load<CLIConfig>();
-        float threshold = Math.Clamp(config.ClassificationThreshold, 0.01f, 0.99f);
+        float threshold = Math.Clamp(config.ClassificationThreshold, 0.01f, 0.9999f);
 
         ConsoleTheme.RenderPageHeader("Model Benchmark", _session);
 
@@ -82,34 +83,102 @@ public sealed class BenchmarkMenuPage : MenuPage
             if (result is null)
                 return MenuPageResponse.PreviousPage();
 
-            // Allow instant threshold exploration, re-run, or switching directories
+            // Allow instant threshold exploration, snapping to target FPR, saving, re-run, or switching directories
             bool shouldRerun = false;
+            string? statusNote = null;
+            List<AntiCheatBenchmarkReplayResult> allReplays = result.DirectoryResults
+                .SelectMany(d => d.ReplayResults)
+                .ToList();
+            bool hasBothClasses = allReplays.Any(r => !r.ExpectedCheat) && allReplays.Any(r => r.ExpectedCheat);
+
             while (true)
             {
                 AnsiConsole.Clear();
                 ConsoleTheme.RenderPageHeader("Model Benchmark", _session);
                 BenchmarkRenderer.RenderReport(result, stopwatch.Elapsed, threshold);
+
+                if (!string.IsNullOrWhiteSpace(statusNote))
+                {
+                    AnsiConsole.WriteLine();
+                    AnsiConsole.MarkupLine(statusNote);
+                    statusNote = null;
+                }
+
                 AnsiConsole.WriteLine();
+
+                List<string> choices = ["Evaluate at a different threshold"];
+                if (hasBothClasses)
+                    choices.Add("Snap threshold to target FPR (0% / 0.1% / 0.5% / 1%)");
+                choices.Add($"Save threshold ({threshold:F4}) to CLIConfig");
+                choices.Add("Change benchmark directories");
+                choices.Add("Re-run benchmark");
+                choices.Add("Back to Main Menu");
 
                 string action = AnsiConsole.Prompt(
                     new SelectionPrompt<string>()
                         .Title("[cyan1]Action:[/]")
-                        .AddChoices(
-                            "Evaluate at a different threshold",
-                            "Change benchmark directories",
-                            "Re-run benchmark",
-                            "Back to Main Menu"));
+                        .AddChoices(choices));
 
                 if (action == "Evaluate at a different threshold")
                 {
                     float newThr = AnsiConsole.Prompt(
-                        new TextPrompt<float>("[cyan1]Classification threshold (0.01 – 0.99):[/]")
+                        new TextPrompt<float>("[cyan1]Classification threshold (0.01 – 0.9999):[/]")
                             .DefaultValue(threshold)
-                            .Validate(v => v is >= 0.01f and <= 0.99f
+                            .Validate(v => v is >= 0.01f and <= 0.9999f
                                 ? ValidationResult.Success()
-                                : ValidationResult.Error("[indianred1]Enter a value between 0.01 and 0.99.[/]")));
+                                : ValidationResult.Error("[indianred1]Enter a value between 0.01 and 0.9999.[/]")));
 
                     threshold = newThr;
+                    continue;
+                }
+
+                if (action == "Snap threshold to target FPR (0% / 0.1% / 0.5% / 1%)")
+                {
+                    List<float> scores = allReplays.Select(r => r.Probability).ToList();
+                    List<bool> labels = allReplays.Select(r => r.ExpectedCheat).ToList();
+
+                    (string Label, float TargetFpr)[] presets =
+                    [
+                        ("≤ 0.0% FPR (zero false positives)", 0.0f),
+                        ("≤ 0.1% FPR (1 in 1,000)", 0.001f),
+                        ("≤ 0.5% FPR (1 in 200)", 0.005f),
+                        ("≤ 1.0% FPR (1 in 100)", 0.01f),
+                        ("≤ 2.0% FPR (1 in 50)", 0.02f)
+                    ];
+
+                    Dictionary<string, float> presetThresholds = new();
+                    List<string> presetChoices = [];
+                    foreach ((string label, float targetFpr) in presets)
+                    {
+                        AntiCheatMetrics.ThresholdOperatingPoint op = AntiCheatMetrics.ComputeOperatingPointAtFpr(scores, labels, targetFpr);
+                        float clampedThr = Math.Clamp(op.Threshold, 0.01f, 0.9999f);
+                        string item = $"{label}  →  thr {clampedThr:F4} (Rec {op.Recall * 100f:F1}%, FP {op.FalsePositives})";
+                        presetChoices.Add(item);
+                        presetThresholds[item] = clampedThr;
+                    }
+                    presetChoices.Add("Cancel");
+
+                    string picked = AnsiConsole.Prompt(
+                        new SelectionPrompt<string>()
+                            .Title("[cyan1]Select target FPR operating point:[/]")
+                            .AddChoices(presetChoices));
+
+                    if (presetThresholds.TryGetValue(picked, out float snappedThr))
+                    {
+                        threshold = snappedThr;
+                        statusNote = $"[cyan1]Switched active threshold to {threshold:F4} ({threshold * 100f:F2}%).[/]";
+                    }
+
+                    continue;
+                }
+
+                if (action.StartsWith("Save threshold", StringComparison.Ordinal))
+                {
+                    config.ClassificationThreshold = threshold;
+                    if (config.SuspiciousThreshold > threshold)
+                        config.SuspiciousThreshold = MathF.Round(Math.Max(0.01f, threshold * 0.6f), 4);
+                    BaseConfig.Save(config);
+                    statusNote = $"[springgreen2]Saved ClassificationThreshold = {threshold:F4} ({threshold * 100f:F2}%) to CLIConfig.json.[/]";
                     continue;
                 }
 

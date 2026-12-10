@@ -8,5 +8,6 @@ internal class ScoreWatcherOptions
     public int ScoresToCache { get; set; }
     public int DelayBetweenDownloadsMs { get; set; }
     public string ModelPath { get; set; } = "Data/model.best.bin";
-    public float ReportThreshold { get; set; } = 0.55f;
+    public float ReportThreshold { get; set; } = 0.95f;
+    public int MinFramesToAnalyze { get; set; } = 256;
 }

@@ -212,21 +212,44 @@ public unsafe class DatasetArchive : IDisposable
 
     /// <summary>
     /// Creates a leak-free Train / Validation index split grouped by PlayerHash and stratified
-    /// across Normal vs Cheated classes so the same player never appears in both splits.
+    /// across Normal vs Cheated classes so the same player NEVER appears in both splits
+    /// (even if a player has both Normal and Cheated replays).
     /// </summary>
     public (int[] TrainIndices, int[] ValidationIndices) CreateGroupedSplit(
         float validationFraction = 0.15f,
         int seed = 42,
         int maxTotalReplays = 0)
     {
+        (int[] train, int[] val, _) = CreateGroupedThreeWaySplit(
+            validationFraction: validationFraction,
+            calibrationFraction: 0f,
+            seed: seed,
+            maxTotalReplays: maxTotalReplays);
+        return (train, val);
+    }
+
+    /// <summary>
+    /// Creates a leak-free Train / Validation / Calibration split grouped strictly by PlayerHash.
+    /// Players with both Normal and Cheated replays are kept together in a single split to prevent
+    /// cross-split player identity leakage.
+    /// </summary>
+    public (int[] TrainIndices, int[] ValidationIndices, int[] CalibrationIndices) CreateGroupedThreeWaySplit(
+        float validationFraction = 0.15f,
+        float calibrationFraction = 0f,
+        int seed = 42,
+        int maxTotalReplays = 0)
+    {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
 
         validationFraction = Math.Clamp(validationFraction, 0.01f, 0.5f);
+        calibrationFraction = Math.Clamp(calibrationFraction, 0f, 0.3f);
+        if (validationFraction + calibrationFraction > 0.6f)
+            calibrationFraction = Math.Max(0f, 0.6f - validationFraction);
+
         Random rng = new Random(seed);
 
-        // Group replay indices by player (anonymous PlayerHash == 0 stays per-replay)
-        Dictionary<ulong, List<int>> normalGroups = new();
-        Dictionary<ulong, List<int>> cheatGroups = new();
+        // Group ALL replays by player first so a player with both Normal and Cheat replays never splits across train/val/cal
+        Dictionary<ulong, (List<int> Indices, bool HasNormal, bool HasCheat)> allPlayerGroups = new();
         ulong syntheticKey = 1UL << 63;
 
         for (int i = 0; i < Count; i++)
@@ -236,36 +259,58 @@ public unsafe class DatasetArchive : IDisposable
                 continue;
 
             ulong key = meta.PlayerHash != 0 ? meta.PlayerHash : syntheticKey++;
-            Dictionary<ulong, List<int>> target = meta.Class == ReplayDatasetClass.Normal ? normalGroups : cheatGroups;
-
-            if (!target.TryGetValue(key, out List<int>? list))
+            if (!allPlayerGroups.TryGetValue(key, out var group))
             {
-                list = [];
-                target[key] = list;
+                group = ([], false, false);
             }
 
-            list.Add(i);
+            group.Indices.Add(i);
+            if (meta.Class == ReplayDatasetClass.Normal)
+                group.HasNormal = true;
+            else
+                group.HasCheat = true;
+
+            allPlayerGroups[key] = group;
+        }
+
+        List<List<int>> normalOnlyGroups = new();
+        List<List<int>> cheatOnlyGroups = new();
+        List<List<int>> mixedPlayerGroups = new();
+
+        foreach (var kv in allPlayerGroups)
+        {
+            if (kv.Value.HasNormal && kv.Value.HasCheat)
+                mixedPlayerGroups.Add(kv.Value.Indices);
+            else if (kv.Value.HasNormal)
+                normalOnlyGroups.Add(kv.Value.Indices);
+            else
+                cheatOnlyGroups.Add(kv.Value.Indices);
         }
 
         List<int> train = new();
         List<int> val = new();
+        List<int> cal = new();
 
         int maxPerClass = maxTotalReplays > 0 ? Math.Max(2, maxTotalReplays / 2) : int.MaxValue;
-        PartitionClassGroups(normalGroups, validationFraction, maxPerClass, rng, train, val);
-        PartitionClassGroups(cheatGroups, validationFraction, maxPerClass, rng, train, val);
+        PartitionPlayerGroups(normalOnlyGroups, validationFraction, calibrationFraction, maxPerClass, rng, train, val, cal);
+        PartitionPlayerGroups(cheatOnlyGroups, validationFraction, calibrationFraction, maxPerClass, rng, train, val, cal);
+        PartitionPlayerGroups(mixedPlayerGroups, validationFraction, calibrationFraction, maxPerClass, rng, train, val, cal);
 
-        return (train.ToArray(), val.ToArray());
+        return (train.ToArray(), val.ToArray(), cal.ToArray());
     }
 
-    static void PartitionClassGroups(
-        Dictionary<ulong, List<int>> groups,
+    static void PartitionPlayerGroups(
+        List<List<int>> groupList,
         float validationFraction,
+        float calibrationFraction,
         int maxClassReplays,
         Random rng,
         List<int> trainOut,
-        List<int> valOut)
+        List<int> valOut,
+        List<int> calOut)
     {
-        List<List<int>> groupList = groups.Values.ToList();
+        if (groupList.Count == 0)
+            return;
 
         // Fisher-Yates shuffle groups
         for (int i = groupList.Count - 1; i > 0; i--)
@@ -287,12 +332,24 @@ public unsafe class DatasetArchive : IDisposable
             totalSelected += group.Count;
         }
 
+        int targetCalCount = calibrationFraction > 0f
+            ? Math.Max(1, (int)Math.Round(totalSelected * calibrationFraction))
+            : 0;
         int targetValCount = Math.Max(1, (int)Math.Round(totalSelected * validationFraction));
+        int currentCalCount = 0;
         int currentValCount = 0;
+
+        int trainStartCount = trainOut.Count;
+        int valStartCount = valOut.Count;
 
         foreach (List<int> group in selectedGroups)
         {
-            if (currentValCount < targetValCount && selectedGroups.Count > 1)
+            if (targetCalCount > 0 && currentCalCount < targetCalCount && selectedGroups.Count > 2)
+            {
+                calOut.AddRange(group);
+                currentCalCount += group.Count;
+            }
+            else if (currentValCount < targetValCount && selectedGroups.Count > 1)
             {
                 valOut.AddRange(group);
                 currentValCount += group.Count;
@@ -303,12 +360,14 @@ public unsafe class DatasetArchive : IDisposable
             }
         }
 
-        // Edge case: ensure train is never empty if there was only 1 giant group
-        if (trainOut.Count == 0 && valOut.Count > 1)
+        // Edge case: ensure train receives samples if there was only 1 giant group
+        int addedTrain = trainOut.Count - trainStartCount;
+        int addedVal = valOut.Count - valStartCount;
+        if (addedTrain == 0 && addedVal > 1)
         {
-            int moveCount = valOut.Count - Math.Max(1, (int)Math.Round(valOut.Count * validationFraction));
-            trainOut.AddRange(valOut.GetRange(0, moveCount));
-            valOut.RemoveRange(0, moveCount);
+            int moveCount = addedVal - Math.Max(1, (int)Math.Round(addedVal * validationFraction));
+            trainOut.AddRange(valOut.GetRange(valStartCount, moveCount));
+            valOut.RemoveRange(valStartCount, moveCount);
         }
     }
 

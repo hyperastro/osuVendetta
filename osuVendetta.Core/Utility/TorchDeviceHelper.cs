@@ -27,7 +27,8 @@ public static class TorchDeviceHelper
         {
             if (cuda.is_available())
             {
-                statusMessage = $"CUDA enabled ({cuda.device_count()} GPU(s) detected)";
+                EnableCudaOptimizations();
+                statusMessage = $"CUDA enabled ({cuda.device_count()} GPU(s) detected, TF32)";
                 return DeviceType.CUDA;
             }
 
@@ -37,6 +38,19 @@ public static class TorchDeviceHelper
 
         statusMessage = "CPU configuration selected";
         return DeviceType.CPU;
+    }
+
+    public static void EnableCudaOptimizations()
+    {
+        try
+        {
+            backends.cuda.matmul.allow_tf32 = true;
+            backends.cudnn.allow_tf32 = true;
+        }
+        catch
+        {
+            // Ignore on CPU-only or older backends
+        }
     }
 
     public static DeviceType GetConfiguredDevice()
