@@ -34,7 +34,7 @@ Note
 
 **osuVendetta.\***
 
-- .Net 9
+- .NET 11
 - Preferably ``Visual Studio`` ``Community Edition`` (Enable ``Preview`` mode)
 
 ## 2. Setup

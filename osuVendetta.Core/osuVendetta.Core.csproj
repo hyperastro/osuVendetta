@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <Configurations>Debug-Linux-Cpu;Debug-Linux-Cuda;Debug-Win-Cpu;Debug-Win-Cuda;Release-Linux-Cpu;Release-Linux-Cuda;Release-Win-Cpu;Release-Win-Cuda</Configurations>
@@ -12,8 +12,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="OsuParsers" Version="1.7.1" />
-    <PackageReference Include="TorchSharp" Version="0.105.0" />
+    <PackageReference Include="OsuParsers" Version="1.7.2" />
+    <PackageReference Include="TorchSharp" Version="0.107.0" />
   </ItemGroup>
 
   <!-- Package references dependent on plattform and cpu/cuda-->
@@ -32,7 +32,7 @@
   </PropertyGroup>
 
   <ItemGroup Condition="'$(Configuration)' == 'Release-Win-Cuda' Or '$(Configuration)' == 'Debug-Win-Cuda'">
-    <PackageReference Include="TorchSharp-cuda-windows" Version="0.105.0" />
+    <PackageReference Include="TorchSharp-cuda-windows" Version="0.107.0" />
   </ItemGroup>
 
   <!-- Linux cpu-->
