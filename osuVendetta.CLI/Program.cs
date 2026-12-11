@@ -20,7 +20,6 @@ internal static class Program
     static async Task Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
-        ApplyConfigBasePath();
         TryConfigureConsoleWindow();
 
         HostApplicationBuilder builder = Host.CreateApplicationBuilder(args);
@@ -59,25 +58,6 @@ internal static class Program
 
         services.AddSingleton<IInferenceService, InferenceService>();
         services.AddHostedService<MenuService>();
-    }
-
-    static void ApplyConfigBasePath()
-    {
-        // Support optional gitignored local ConfigDir.OverwriteConfigDir() if present
-        Type? configDirType = typeof(Program).Assembly.GetType("osuVendetta.CLI.ConfigDir");
-        MethodInfo? overwriteMethod = configDirType?.GetMethod(
-            "OverwriteConfigDir",
-            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-
-        if (overwriteMethod is not null)
-        {
-            overwriteMethod.Invoke(null, null);
-            return;
-        }
-
-        string? envBasePath = Environment.GetEnvironmentVariable("OSUVENDETTA_BASE_PATH");
-        if (!string.IsNullOrWhiteSpace(envBasePath))
-            BaseConfig.BasePath = envBasePath;
     }
 
     static void TryConfigureConsoleWindow()
